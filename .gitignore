@@ -32,6 +32,7 @@ raw/
 .omc/
 .worktrees/
 .playwright-mcp/
+.colab_logs/
 
 # Secrets / env files
 .env

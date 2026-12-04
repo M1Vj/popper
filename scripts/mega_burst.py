@@ -146,18 +146,22 @@ def _est_min_remaining_sec(job: dict) -> float:
 
 def _is_compatible(job: dict) -> bool:
     arm = job.get("arm", "")
-    if arm in ("phase0_calibration", "base_eval"):
-        if "Qwen3-4B" in job.get("model_id", "") and _vram_gb < 22.0:
+    model_id = job.get("model_id", "")
+    if arm == "phase0_calibration":
+        return True
+    if arm == "base_eval":
+        # Only 1.5B base_eval runs reliably under 36 min on T4; 3B/4B base_evals require L4/A100/G4/H100!
+        if ("SmolLM3" in model_id or "Qwen3-4B" in model_id) and not _is_l4_or_better:
             return False
         return True
     use_lora = bool(job.get("use_lora", False))
     if (not use_lora) and (not _use_bf16):
         # Never crash Full-FT on non-bf16 T4
         return False
-    if "Qwen3-4B" in job.get("model_id", "") and _vram_gb < 22.0:
+    if "Qwen3-4B" in model_id and _vram_gb < 22.0:
         return False
-    # Don't run 100-step 3B RLVR on T4 (would stop at ~step 30); reserve for L4/A100/G4/H100
-    if (not _is_l4_or_better) and ("SmolLM3" in job.get("model_id", "")) and arm != "falsify_sft":
+    # Reserve 100-step 3B RLVR for L4/A100/G4/H100; allow 3B falsify_sft on T4
+    if (not _is_l4_or_better) and ("SmolLM3" in model_id) and arm != "falsify_sft":
         return False
     return True
 
@@ -285,8 +289,10 @@ def _is_t4_compatible_host(job: dict[str, Any]) -> bool:
     model_id = job.get("model_id", "")
     if "Qwen3-4B" in model_id:
         return False
-    if arm in ("phase0_calibration", "base_eval"):
+    if arm == "phase0_calibration":
         return True
+    if arm == "base_eval":
+        return "SmolLM3" not in model_id
     if not bool(job.get("use_lora", False)):
         return False
     if "SmolLM3" in model_id and arm != "falsify_sft":
@@ -299,9 +305,9 @@ def main() -> int:
     parser.add_argument("--worker-name", required=True, help="Short worker identifier (e.g. wA-b1s42).")
     parser.add_argument("--gpu", default="L4", choices=["H100", "G4", "A100", "L4", "T4"])
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
-    parser.add_argument("--max-completion-tokens", type=int, default=512)
+    parser.add_argument("--max-completion-tokens", type=int, default=384)
     parser.add_argument("--max-rounds", type=int, default=40)
-    parser.add_argument("--burst-limit-sec", type=int, default=2280)
+    parser.add_argument("--burst-limit-sec", type=int, default=2160)
     parser.add_argument(
         "--lease-broker",
         default=os.environ.get("POPPER_COLAB_LEASE_BROKER", ""),
@@ -379,7 +385,38 @@ def main() -> int:
                 f"(session={session_name}, pending={len(pending)}: {[j['run_id'] for j in pending[:4]]})",
                 flush=True,
             )
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            log_dir = REPO_ROOT / ".colab_logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            sess_log_path = log_dir / f"{session_name}.log"
+            captured_lines: list[str] = []
+            with open(sess_log_path, "w", encoding="utf-8") as lf:
+                p = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert p.stdout is not None
+                for line in p.stdout:
+                    lf.write(line)
+                    lf.flush()
+                    captured_lines.append(line)
+                    if any(
+                        tok in line
+                        for tok in (
+                            "[mega-burst]",
+                            "[popper]",
+                            "[phase0]",
+                            "[colab_lease]",
+                            "Error",
+                            "Exception",
+                            "Traceback",
+                        )
+                    ):
+                        print(f"[{args.worker_name}] {line.rstrip()}", flush=True)
+                rc = p.wait()
+            stdout_full = "".join(captured_lines)
             new_files = sorted(
                 [
                     p
@@ -389,24 +426,21 @@ def main() -> int:
                 key=lambda p: p.name,
             )
             if new_files:
-                _attribute_cu_to_new_manifests(new_files, args.lease_broker, session_name, proc.stdout)
+                _attribute_cu_to_new_manifests(new_files, args.lease_broker, session_name, stdout_full)
                 print(
                     f"[{args.worker_name}] SYNCED {len(new_files)} new manifest(s): {[p.name for p in new_files]}",
                     flush=True,
                 )
-            if proc.returncode == 0:
-                # Immediately loop to check if more jobs remain in queue
+            if rc == 0:
                 time.sleep(2.0)
                 continue
 
-            combined = (proc.stdout[-1200:] + "\n" + proc.stderr[-1200:]).strip()
             print(
-                f"[{args.worker_name}] ROUND {round_num} rc={proc.returncode} new={len(new_files)}:\n{combined[-800:]}",
+                f"[{args.worker_name}] ROUND {round_num} rc={rc} new={len(new_files)} (full log: {sess_log_path.name}):\n"
+                f"{stdout_full[-800:]}",
                 flush=True,
             )
-            # If rc == 3 (0 compatible jobs on allocated GPU, e.g. T4 when only L4+ jobs remain),
-            # automatically upgrade requested GPU floor from T4 -> L4!
-            if proc.returncode == 3 and args.gpu == "T4":
+            if rc == 3 and args.gpu == "T4":
                 print(f"[{args.worker_name}] Upgrading GPU request from T4 -> L4 for remaining bf16/3B jobs.", flush=True)
                 args.gpu = "L4"
             time.sleep(5.0)

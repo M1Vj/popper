@@ -131,6 +131,7 @@ def _batch_generate(
     temperature: float = 0.7,
     top_p: float = 0.95,
     batch_size: int = 128,
+    stop_strings: list[str] | None = None,
 ) -> tuple[list[str], list[int], list[list[int]], list[list[int]]]:
     """Batched generation returning `(texts, lengths, prompt_id_lists, completion_id_lists)`.
 
@@ -170,8 +171,9 @@ def _batch_generate(
     prev_cache = getattr(model.config, "use_cache", True)
     model.config.use_cache = True
     cur_bs = max(1, int(batch_size))
+    use_stop_strings = bool(stop_strings)
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             i = 0
             while i < n_prompts:
                 chunk = sorted_prompts[i : i + cur_bs]
@@ -194,7 +196,17 @@ def _batch_generate(
                     if temperature > 0.0:
                         gen_kwargs["temperature"] = temperature
                         gen_kwargs["top_p"] = top_p
-                    out = model.generate(**enc, **gen_kwargs)
+                    if use_stop_strings and stop_strings:
+                        gen_kwargs["stop_strings"] = stop_strings
+                        gen_kwargs["tokenizer"] = tokenizer
+                    try:
+                        out = model.generate(**enc, **gen_kwargs)
+                    except TypeError:
+                        # Older transformers fallback without stop_strings kwarg
+                        gen_kwargs.pop("stop_strings", None)
+                        gen_kwargs.pop("tokenizer", None)
+                        use_stop_strings = False
+                        out = model.generate(**enc, **gen_kwargs)
                 except RuntimeError as exc:
                     if "out of memory" in str(exc).lower() and cur_bs > 1:
                         cur_bs = max(1, cur_bs // 2)
@@ -225,6 +237,11 @@ def _batch_generate(
                     lengths_s.append(len(c_ids))
                     texts_s.append(tokenizer.decode(c_ids, skip_special_tokens=True))
                 i += len(chunk)
+                if n_prompts >= 512 and (i == n_prompts or (i // max(1, cur_bs)) % 15 == 0):
+                    print(
+                        f"[popper] _batch_generate progress: {i}/{n_prompts} (bs={cur_bs}, max_new={max_new_tokens})",
+                        flush=True,
+                    )
     finally:
         model.config.use_cache = prev_cache
         if was_training:
@@ -687,6 +704,7 @@ def _eval_z3spec_checkpoint(
             temperature=0.7,
             top_p=0.95,
             batch_size=gen_batch_size,
+            stop_strings=["</answer>"],
         )
         grouped = [outs[i * n_syn_samples : (i + 1) * n_syn_samples] for i in range(len(specs))]
         return evaluate_z3spec_synthesis_completions(specs, grouped, ks=(1, 4, 16, 32))
@@ -705,13 +723,26 @@ def _eval_z3spec_checkpoint(
             temperature=0.7,
             top_p=0.95,
             batch_size=gen_batch_size,
+            stop_strings=["</answer>"],
         )
         grouped = [outs[i * n_samp : (i + 1) * n_samp] for i in range(len(muts))]
         return evaluate_z3spec_falsification_completions(specs, muts, grouped, ks=(1, 4, 16, 32))
 
     res_id = _run_syn(id_specs)
+    print(
+        f"[popper] eval id_syn done ({time.perf_counter() - t0:.1f}s): p@1={res_id['pass_at_k'].get('1', 0):.3f}",
+        flush=True,
+    )
     res_ood = _run_syn(ood_specs)
+    print(
+        f"[popper] eval ood_syn done ({time.perf_counter() - t0:.1f}s): p@1={res_ood['pass_at_k'].get('1', 0):.3f}",
+        flush=True,
+    )
     res_ref = _run_ref(id_specs, id_muts_narrow, n_ref_samples)
+    print(
+        f"[popper] eval ref_narrow done ({time.perf_counter() - t0:.1f}s): p@1={res_ref['pass_at_k'].get('1', 0):.3f}",
+        flush=True,
+    )
 
     out: dict[str, Any] = {
         "z3_id_syn": {
@@ -764,6 +795,7 @@ def _eval_z3spec_checkpoint(
             max_new_tokens=max_new_tokens,
             temperature=0.0,
             batch_size=gen_batch_size,
+            stop_strings=["</answer>"],
         )
         hits = [
             1 if verify_joint_exec(smap[m.spec_id], m.mutant_code, x0, comp)[0] else 0
@@ -846,7 +878,13 @@ def _eval_public_ood_benchmarks(
                 for r in crux
             ]
             outs_i, _, _, _ = _batch_generate(
-                model, tokenizer, p_i, max_new_tokens=256, temperature=0.0, batch_size=gen_batch_size
+                model,
+                tokenizer,
+                p_i,
+                max_new_tokens=256,
+                temperature=0.0,
+                batch_size=gen_batch_size,
+                stop_strings=["</answer>"],
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
                 hits_i = list(
@@ -858,7 +896,13 @@ def _eval_public_ood_benchmarks(
                 for r in crux
             ]
             outs_o, _, _, _ = _batch_generate(
-                model, tokenizer, p_o, max_new_tokens=256, temperature=0.0, batch_size=gen_batch_size
+                model,
+                tokenizer,
+                p_o,
+                max_new_tokens=256,
+                temperature=0.0,
+                batch_size=gen_batch_size,
+                stop_strings=["</answer>"],
             )
             hits_o = [1 if grade_cruxeval_o(r["output"], o) else 0 for r, o in zip(crux, outs_o)]
             results["cruxeval_i"] = {"acc": float(np.mean(hits_i)), "n": len(hits_i), "hits": hits_i}
@@ -1156,9 +1200,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
         default_micro_bs = 4
     elif vram_gb < 36.0:
-        # L4 (24 GB, bf16): 1.5B fits full 128 rollout batch in ONE pass (~9 GB) & 256 eval!
+        # L4 (24 GB, bf16): 1.5B fits full 128 rollout batch in ONE pass (~9 GB) & 256 eval;
+        # 3B fits 64 rollout / 192 eval (with automatic OOM backoff in _batch_generate).
         gen_bs = min(gen_bs, 128 if is_small_model else 64)
-        eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 128)
+        eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 192)
         default_micro_bs = 8
     elif vram_gb < 48.0:
         # A100-40GB: 128 rollout / 256 eval fits easily for both 1.5B and 3B-4B
@@ -1241,16 +1286,30 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     trajectory: dict[str, Any] = {}
     step_logs: list[dict[str, Any]] = []
 
+    # Hardware-calibrated eval reserve so L4/T4 NEVER overrun Colab's 2700s execution timeout!
+    if vram_gb >= 36.0:
+        eval_reserve_sec = 420.0
+        full32_thresh_sec = 420.0
+        full16_thresh_sec = 200.0
+    elif is_small_model:
+        eval_reserve_sec = 660.0
+        full32_thresh_sec = 600.0
+        full16_thresh_sec = 260.0
+    else:
+        eval_reserve_sec = 900.0
+        full32_thresh_sec = 840.0
+        full16_thresh_sec = 380.0
+
     def _run_guarded_final_eval(include_extra: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Run final Z3Spec eval, shrinking cleanly if WallClockGuard remaining < 480s."""
+        """Run final Z3Spec eval, shrinking cleanly by hardware tier to guarantee zero timeouts."""
         rem = guard.remaining_sec
         extra_bands = (
             {"coarse": mut_coarse_id, "ultra_thin": mut_ultra_id}
-            if (include_extra and rem >= 480.0)
+            if (include_extra and rem >= full32_thresh_sec + 180.0)
             else None
         )
-        if rem < 200.0:
-            print(f"[popper] WallClockGuard ({rem:.0f}s left): shrinking final_eval to mid60 fast mode")
+        if rem < full16_thresh_sec:
+            print(f"[popper] WallClockGuard ({rem:.0f}s left): shrinking final_eval to mid60 fast mode", flush=True)
             z3_res = _eval_z3spec_checkpoint(
                 model,
                 tokenizer,
@@ -1264,10 +1323,11 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 gen_batch_size=eval_gen_bs,
                 include_extra_bands=None,
                 include_joint_exec=False,
+                guard=guard,
             )
             meta = {"final_eval_shrunk": True, "final_eval_mode": "mid60_fast"}
-        elif rem < 480.0:
-            print(f"[popper] WallClockGuard ({rem:.0f}s left): shrinking final_eval to full200 N=16/8")
+        elif rem < full32_thresh_sec:
+            print(f"[popper] WallClockGuard ({rem:.0f}s left): shrinking final_eval to full200 N=16/8", flush=True)
             z3_res = _eval_z3spec_checkpoint(
                 model,
                 tokenizer,
@@ -1281,6 +1341,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 gen_batch_size=eval_gen_bs,
                 include_extra_bands=None,
                 include_joint_exec=True,
+                guard=guard,
             )
             meta = {"final_eval_shrunk": True, "final_eval_mode": "full200_n16"}
         else:
@@ -1306,21 +1367,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     if arm == "base_eval":
         z3_full, final_eval_meta = _run_guarded_final_eval(include_extra=True)
         mid60_metrics = _compute_mid60_slice_metrics(z3_full, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
-        ood_pub: dict[str, Any] = {}
-        if run_public_ood and guard.remaining_sec >= 240.0:
-            ood_pub = _eval_public_ood_benchmarks(
-                model,
-                tokenizer,
-                model_id,
-                gen_batch_size=max(16, eval_gen_bs // 2),
-                n_code_samples=8,
-                n_crux_items=200,
-                pyrefute_path=pyrefute_path,
-                guard=guard,
-            )
-        elif run_public_ood:
-            ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
         trajectory["0"] = {"step": 0, "kl_from_base": 0.0, **mid60_metrics, **z3_full}
+        out_path = MANIFEST_DIR / f"{run_id}.json"
+        # Save verified checkpoint manifest BEFORE public_ood so Z3Spec metrics are never lost!
         manifest = {
             "run_id": run_id,
             "git_sha": git_sha,
@@ -1335,7 +1384,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 **final_eval_meta,
                 "trajectory": trajectory,
                 "final_z3": z3_full,
-                "public_ood": ood_pub,
+                "public_ood": {"status": "pending"},
             },
             "per_item_outcomes": {
                 "z3_id_syn_counts": z3_full["z3_id_syn"]["counts_correct"],
@@ -1343,9 +1392,26 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 "z3_id_ref_narrow_counts": z3_full["z3_id_ref_narrow"]["counts_correct"],
             },
         }
-        out_path = MANIFEST_DIR / f"{run_id}.json"
+        write_verified_manifest(out_path, manifest)
+
+        ood_pub: dict[str, Any] = {}
+        if run_public_ood and guard.remaining_sec >= 240.0:
+            ood_pub = _eval_public_ood_benchmarks(
+                model,
+                tokenizer,
+                model_id,
+                gen_batch_size=max(16, eval_gen_bs // 2),
+                n_code_samples=8,
+                n_crux_items=200,
+                pyrefute_path=pyrefute_path,
+                guard=guard,
+            )
+        elif run_public_ood:
+            ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
+        manifest["wall_seconds"] = round(time.monotonic() - t_start, 2)
+        manifest["metrics"]["public_ood"] = ood_pub
         digest = write_verified_manifest(out_path, manifest)
-        print(f"[popper] Completed base_eval {run_id} sha256={digest[:16]}")
+        print(f"[popper] Completed base_eval {run_id} sha256={digest[:16]}", flush=True)
         return manifest
 
     # 4. Handle `falsify_sft` arm (H4 Code Falsification Imitation Trap!)
@@ -1538,8 +1604,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
     completed_steps = start_step
     for step in range(start_step + 1, steps + 1):
-        if guard.should_stop(reserve_sec=480.0):
-            print(f"[popper] Wall-clock guard triggered at step {step-1} (elapsed={guard.elapsed_sec:.1f}s)")
+        if guard.should_stop(reserve_sec=eval_reserve_sec):
+            print(f"[popper] Wall-clock guard triggered at step {step-1} (elapsed={guard.elapsed_sec:.1f}s, reserve={eval_reserve_sec:.0f}s)", flush=True)
             if save_checkpoint_dir is not None:
                 _save_training_checkpoint(
                     save_checkpoint_dir,
@@ -1615,6 +1681,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
         # Rollout G completions per prompt returning exact raw token IDs (zero EOS stripping / zero BPE drift)
         prompts_rep = [p for _, p, _ in batch_items for _ in range(group_size)]
+        rollout_stops = ["</answer>"] if all(tt in ("ref", "exec", "pr_ref") for tt, _, _ in batch_items) else None
         completions, comp_lens, prompt_ids_rep, comp_ids_rep = _batch_generate(
             model,
             tokenizer,
@@ -1623,6 +1690,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             temperature=0.8,
             top_p=0.95,
             batch_size=gen_bs,
+            stop_strings=rollout_stops,
         )
 
         # Deterministic binary {0, 1} verification (parallelized with 8 workers for PyRefute-600 sandbox!)
@@ -1789,7 +1857,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             )
 
         # P0-G5 Fast Mid-60 Intermediate Trajectory Envelope Checkpoint Evaluation (~60s each!)
-        if step in eval_steps and step < steps and guard.remaining_sec >= 600.0:
+        if step in eval_steps and step < steps and guard.remaining_sec >= (eval_reserve_sec + 180.0):
             kl_t = _measure_probe_kl(
                 model,
                 ref_model,
@@ -1868,21 +1936,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         **z3_final,
     }
 
-    ood_pub: dict[str, Any] = {}
-    if run_public_ood and guard.remaining_sec >= 240.0:
-        ood_pub = _eval_public_ood_benchmarks(
-            model,
-            tokenizer,
-            model_id,
-            gen_batch_size=max(16, eval_gen_bs // 2),
-            n_code_samples=8,
-            n_crux_items=200,
-            pyrefute_path=pyrefute_path,
-            guard=guard,
-        )
-    elif run_public_ood:
-        ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
-
+    out_path = MANIFEST_DIR / f"{run_id}.json"
+    # Pre-OOD atomic checkpoint manifest so trained Z3Spec + trajectory + KL are never lost!
     manifest = {
         "run_id": run_id,
         "git_sha": git_sha,
@@ -1902,7 +1957,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             "step_logs": step_logs,
             "trajectory": trajectory,
             "final_z3": z3_final,
-            "public_ood": ood_pub,
+            "public_ood": {"status": "pending"},
         },
         "per_item_outcomes": {
             "z3_id_syn_counts": z3_final["z3_id_syn"]["counts_correct"],
@@ -1910,7 +1965,25 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             "z3_id_ref_narrow_counts": z3_final["z3_id_ref_narrow"]["counts_correct"],
         },
     }
-    out_path = MANIFEST_DIR / f"{run_id}.json"
+    write_verified_manifest(out_path, manifest)
+
+    ood_pub: dict[str, Any] = {}
+    if run_public_ood and guard.remaining_sec >= 240.0:
+        ood_pub = _eval_public_ood_benchmarks(
+            model,
+            tokenizer,
+            model_id,
+            gen_batch_size=max(16, eval_gen_bs // 2),
+            n_code_samples=8,
+            n_crux_items=200,
+            pyrefute_path=pyrefute_path,
+            guard=guard,
+        )
+    elif run_public_ood:
+        ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
+
+    manifest["wall_seconds"] = round(time.monotonic() - t_start, 2)
+    manifest["metrics"]["public_ood"] = ood_pub
     digest = write_verified_manifest(out_path, manifest)
     id_pmax = z3_final["z3_id_syn"]["pass_at_k"].get("32", z3_final["z3_id_syn"]["pass_at_k"].get("16", 0.0))
     ood_pmax = z3_final["z3_ood_syn"]["pass_at_k"].get("32", z3_final["z3_ood_syn"]["pass_at_k"].get("16", 0.0))
