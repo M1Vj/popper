@@ -40,8 +40,13 @@ def evaluate_z3spec_synthesis_completions(
     for spec, comps in zip(specs, completions_per_spec):
         verdicts: list[int] = []
         fb_count = 0
+        code_cache: dict[str, Any] = {}
         for comp in comps:
-            res = verify_synthesis(spec, comp)
+            key = extract_python_code(comp).strip()
+            res = code_cache.get(key)
+            if res is None:
+                res = verify_synthesis(spec, comp)
+                code_cache[key] = res
             total_evals += 1
             if res.used_fallback:
                 total_fallbacks += 1
@@ -83,8 +88,13 @@ def evaluate_z3spec_falsification_completions(
     for mut, comps in zip(mutants, completions_per_item):
         spec = spec_map[mut.spec_id]
         verdicts: list[int] = []
+        wit_cache: dict[str, bool] = {}
         for comp in comps:
-            ok, _ = verify_witness(spec, mut.mutant_code, comp)
+            key = comp.strip()
+            ok = wit_cache.get(key)
+            if ok is None:
+                ok, _ = verify_witness(spec, mut.mutant_code, comp)
+                wit_cache[key] = bool(ok)
             verdicts.append(1 if ok else 0)
         c = sum(verdicts)
         counts_correct.append(c)

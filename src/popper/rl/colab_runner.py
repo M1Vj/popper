@@ -152,37 +152,57 @@ def _batch_generate(
         eos_set = set()
     pad_id = tokenizer.pad_token_id
 
-    texts: list[str] = []
-    lengths: list[int] = []
-    prompt_id_lists: list[list[int]] = []
-    completion_id_lists: list[list[int]] = []
+    n_prompts = len(prompts)
+    if n_prompts == 0:
+        return [], [], [], []
+
+    # Sort by approximate character length so padded prompt lengths stay tightly packed,
+    # then restore exact original order before returning!
+    order = sorted(range(n_prompts), key=lambda idx: len(prompts[idx]))
+    sorted_prompts = [prompts[idx] for idx in order]
+
+    texts_s: list[str] = []
+    lengths_s: list[int] = []
+    prompt_id_lists_s: list[list[int]] = []
+    completion_id_lists_s: list[list[int]] = []
     was_training = model.training
     model.eval()
     prev_cache = getattr(model.config, "use_cache", True)
     model.config.use_cache = True
+    cur_bs = max(1, int(batch_size))
     try:
         with torch.no_grad():
-            for i in range(0, len(prompts), batch_size):
-                chunk = list(prompts[i : i + batch_size])
-                enc = tokenizer(
-                    chunk,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=1536,
-                ).to(model.device)
-                p_len = enc["input_ids"].shape[1]
-                gen_kwargs: dict[str, Any] = {
-                    "max_new_tokens": max_new_tokens,
-                    "do_sample": temperature > 0.0,
-                    "pad_token_id": tokenizer.pad_token_id,
-                    "eos_token_id": tokenizer.eos_token_id,
-                    "use_cache": True,
-                }
-                if temperature > 0.0:
-                    gen_kwargs["temperature"] = temperature
-                    gen_kwargs["top_p"] = top_p
-                out = model.generate(**enc, **gen_kwargs)
+            i = 0
+            while i < n_prompts:
+                chunk = sorted_prompts[i : i + cur_bs]
+                try:
+                    enc = tokenizer(
+                        chunk,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
+                        max_length=1536,
+                    ).to(model.device)
+                    p_len = enc["input_ids"].shape[1]
+                    gen_kwargs: dict[str, Any] = {
+                        "max_new_tokens": max_new_tokens,
+                        "do_sample": temperature > 0.0,
+                        "pad_token_id": tokenizer.pad_token_id,
+                        "eos_token_id": tokenizer.eos_token_id,
+                        "use_cache": True,
+                    }
+                    if temperature > 0.0:
+                        gen_kwargs["temperature"] = temperature
+                        gen_kwargs["top_p"] = top_p
+                    out = model.generate(**enc, **gen_kwargs)
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and cur_bs > 1:
+                        cur_bs = max(1, cur_bs // 2)
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        print(f"[popper] _batch_generate OOM -> backing off batch_size to {cur_bs}", flush=True)
+                        continue
+                    raise
                 comp_ids = out[:, p_len:]
                 for bi in range(comp_ids.shape[0]):
                     p_mask = enc["attention_mask"][bi] == 1
@@ -200,14 +220,25 @@ def _batch_generate(
                             while end > 0 and row_list[end - 1] == pad_id:
                                 end -= 1
                         c_ids = row_list[:end]
-                    prompt_id_lists.append(p_ids)
-                    completion_id_lists.append(c_ids)
-                    lengths.append(len(c_ids))
-                    texts.append(tokenizer.decode(c_ids, skip_special_tokens=True))
+                    prompt_id_lists_s.append(p_ids)
+                    completion_id_lists_s.append(c_ids)
+                    lengths_s.append(len(c_ids))
+                    texts_s.append(tokenizer.decode(c_ids, skip_special_tokens=True))
+                i += len(chunk)
     finally:
         model.config.use_cache = prev_cache
         if was_training:
             model.train()
+
+    texts = [""] * n_prompts
+    lengths = [0] * n_prompts
+    prompt_id_lists: list[list[int]] = [[] for _ in range(n_prompts)]
+    completion_id_lists: list[list[int]] = [[] for _ in range(n_prompts)]
+    for pos, orig_idx in enumerate(order):
+        texts[orig_idx] = texts_s[pos]
+        lengths[orig_idx] = lengths_s[pos]
+        prompt_id_lists[orig_idx] = prompt_id_lists_s[pos]
+        completion_id_lists[orig_idx] = completion_id_lists_s[pos]
     return texts, lengths, prompt_id_lists, completion_id_lists
 
 
@@ -223,7 +254,7 @@ def _encode_prompt_completion_ids(
     if isinstance(eos_id, (list, tuple)):
         eos_id = eos_id[0] if eos_id else None
     enc_p = tokenizer(list(prompts), padding=False, truncation=True, max_length=1536, add_special_tokens=True)
-    enc_c = tokenizer(list(completions), padding=False, truncation=True, max_length=384, add_special_tokens=False)
+    enc_c = tokenizer(list(completions), padding=False, truncation=True, max_length=512, add_special_tokens=False)
     p_lists: list[list[int]] = []
     c_lists: list[list[int]] = []
     for p_ids, c_ids in zip(enc_p["input_ids"], enc_c["input_ids"]):
@@ -638,6 +669,7 @@ def _eval_z3spec_checkpoint(
     gen_batch_size: int = 256,
     include_extra_bands: dict[str, Sequence[MutantItem]] | None = None,
     include_joint_exec: bool = False,
+    guard: WallClockGuard | None = None,
 ) -> dict[str, Any]:
     """Run batched offline-style evaluation on Z3Spec ID/OOD + Falsify (+ optional bands/T_exec)."""
     t0 = time.perf_counter()
@@ -704,6 +736,9 @@ def _eval_z3spec_checkpoint(
 
     if include_extra_bands:
         for band_name, mut_list in include_extra_bands.items():
+            if guard is not None and guard.remaining_sec < 120.0:
+                out[f"z3_id_ref_{band_name}_skipped_wall_guard"] = True
+                continue
             rb = _run_ref(id_specs, mut_list, min(8, n_ref_samples))
             out[f"z3_id_ref_{band_name}"] = {
                 "pass_at_k": rb["pass_at_k"],
@@ -711,7 +746,7 @@ def _eval_z3spec_checkpoint(
                 "n_samples": rb["n_samples"],
             }
 
-    if include_joint_exec:
+    if include_joint_exec and (guard is None or guard.remaining_sec >= 75.0):
         smap = {s.spec_id: s for s in id_specs}
         exec_items = id_muts_narrow[:100]
         exec_prompts = []
@@ -1113,14 +1148,23 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         if torch.cuda.is_available()
         else 0.0
     )
-    if vram_gb < 24.0:
-        gen_bs = min(gen_bs, 32)
-        eval_gen_bs = min(eval_gen_bs, 32)
+    is_small_model = ("1.5B" in model_id) or ("1.5b" in model_id)
+    if vram_gb < 22.0:
+        # T4 (15-16 GB): 1.5B KV cache is tiny (28.6 KB/tok -> 128 eval bs fits in ~6 GB);
+        # 3B-4B models fit comfortably at gen_bs=48 / eval_gen_bs=64 with OOM backoff safety.
+        gen_bs = min(gen_bs, 64 if is_small_model else 48)
+        eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
         default_micro_bs = 4
-    elif vram_gb < 48.0:
-        gen_bs = min(gen_bs, 64)
-        eval_gen_bs = min(eval_gen_bs, 128)
+    elif vram_gb < 36.0:
+        # L4 (24 GB, bf16): 1.5B fits full 128 rollout batch in ONE pass (~9 GB) & 256 eval!
+        gen_bs = min(gen_bs, 128 if is_small_model else 64)
+        eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 128)
         default_micro_bs = 8
+    elif vram_gb < 48.0:
+        # A100-40GB: 128 rollout / 256 eval fits easily for both 1.5B and 3B-4B
+        gen_bs = min(gen_bs, 128)
+        eval_gen_bs = min(eval_gen_bs, 256)
+        default_micro_bs = 8 if not is_small_model else 16
     else:
         default_micro_bs = 16
     micro_bs = int(cfg.get("micro_bs", default_micro_bs))
@@ -1253,6 +1297,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 gen_batch_size=eval_gen_bs,
                 include_extra_bands=extra_bands,
                 include_joint_exec=True,
+                guard=guard,
             )
             meta = {"final_eval_shrunk": False, "final_eval_mode": "full200_n32"}
         return z3_res, meta
