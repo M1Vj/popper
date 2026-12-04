@@ -42,7 +42,7 @@ def main() -> int:
         return 2
 
     repo_root = Path(__file__).resolve().parent.parent
-    sync_up = args.sync_up or str(repo_root)
+    sync_up = args.sync_up or str(repo_root / "src")
     sync_down_local = args.sync_down_local or str(repo_root / "results" / "manifests")
 
     cmd = [
@@ -55,7 +55,7 @@ def main() -> int:
         "--gpu",
         args.gpu,
         "--remote-dir",
-        "/content/popper",
+        "/content/popper/src",
         "--sync-up",
         sync_up,
         "--sync-down-remote",

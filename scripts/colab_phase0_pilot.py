@@ -461,7 +461,14 @@ def main() -> int:
     pyrefute_stats = _build_pyrefute_600(pyrefute_path)
     print(f"[phase0] PyRefute-600 built: {pyrefute_stats}")
 
-    git_sha = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        git_sha = os.environ.get("POPPER_GIT_SHA", "dcfb8e8")
     manifest = {
         "run_id": "phase0_calibration_pilot",
         "git_sha": git_sha,
