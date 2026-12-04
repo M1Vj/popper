@@ -70,13 +70,66 @@ def test_sandbox_kills_memory_bomb() -> None:
 
 
 def test_sandbox_executes_valid_solution_class_and_pure_functions() -> None:
-    """P1-G6: Valid LeetCode `class Solution` unwrapping and whitelisted math imports succeed cleanly."""
+    """P1-G6: Valid LeetCode `class Solution` unwrapping and whitelisted math/cmath imports succeed cleanly."""
     code = (
         "import math\n"
+        "import cmath\n"
         "class Solution:\n"
         "    def gcdSum(self, a: int, b: int) -> int:\n"
-        "        return math.gcd(a, b) + a + b\n"
+        "        z = cmath.sqrt(complex(a * a, 0))\n"
+        "        return math.gcd(a, b) + int(round(z.real)) + b\n"
     )
     res = run_in_sandbox(code, "gcdSum", [[6, 9], [10, 15]], timeout_sec=1.5, unwrap_solution=True)
     assert res.ok
     assert res.results == [18, 30]
+
+
+def test_trusted_test_harness_runs_numpy_while_rejecting_malicious_candidate() -> None:
+    """P0-1 & P0-2: trusted_test_harness=True runs numpy EvalPlus harnesses while AST-auditing candidate."""
+    clean_candidate = (
+        "import cmath\n"
+        "def norm_sq(x: float) -> float:\n"
+        "    z = cmath.sqrt(x)\n"
+        "    return float((z * z).real)\n"
+    )
+    numpy_harness = (
+        "import numpy as np\n"
+        "def check(candidate):\n"
+        "    arr = np.array([0.0, 4.0, 9.0])\n"
+        "    got = np.array([candidate(float(v)) for v in arr])\n"
+        "    assert np.allclose(got, arr)\n"
+        "def popper_eval_runner():\n"
+        "    check(norm_sq)\n"
+        "    return 1\n"
+    )
+    combined_clean = f"{clean_candidate}\n\n{numpy_harness}"
+    res_ok = run_in_sandbox(
+        combined_clean,
+        "popper_eval_runner",
+        [[]],
+        timeout_sec=3.0,
+        unwrap_solution=False,
+        trusted_test_harness=True,
+        candidate_code_to_audit=clean_candidate,
+    )
+    assert res_ok.ok, f"Expected numpy trusted harness to pass, got {res_ok}"
+    assert res_ok.results == [1]
+
+    # Malicious candidates MUST still be rejected by AST audit even with trusted_test_harness=True
+    for evil_cand in (
+        "def norm_sq(x):\n    return ().__class__.__bases__[0].__subclasses__()\n",
+        "import os\ndef norm_sq(x):\n    return os.getcwd()\n",
+    ):
+        combined_evil = f"{evil_cand}\n\n{numpy_harness}"
+        res_bad = run_in_sandbox(
+            combined_evil,
+            "popper_eval_runner",
+            [[]],
+            timeout_sec=3.0,
+            unwrap_solution=False,
+            trusted_test_harness=True,
+            candidate_code_to_audit=evil_cand,
+        )
+        assert not res_bad.ok
+        assert res_bad.ast_rejected
+

@@ -30,6 +30,7 @@ from typing import Any, Sequence
 ALLOWED_IMPORTS = frozenset(
     {
         "bisect",
+        "cmath",
         "collections",
         "decimal",
         "fractions",
@@ -278,6 +279,12 @@ SAFE_BUILTINS = {
     "type": type,
     "zip": zip,
     "Exception": Exception,
+    "AssertionError": AssertionError,
+    "AttributeError": AttributeError,
+    "ArithmeticError": ArithmeticError,
+    "OverflowError": OverflowError,
+    "RecursionError": RecursionError,
+    "NotImplementedError": NotImplementedError,
     "ValueError": ValueError,
     "TypeError": TypeError,
     "IndexError": IndexError,
@@ -285,6 +292,9 @@ SAFE_BUILTINS = {
     "ZeroDivisionError": ZeroDivisionError,
     "StopIteration": StopIteration,
     "RuntimeError": RuntimeError,
+    "callable": callable,
+    "format": format,
+    "object": object,
     "__import__": _safe_import,
     "__build_class__": builtins.__build_class__,
     "__name__": "__sandbox__",
@@ -365,10 +375,24 @@ def run_in_sandbox(
     timeout_sec: float = 1.5,
     max_rss_mb: float = 512.0,
     unwrap_solution: bool = True,
+    trusted_test_harness: bool = False,
+    candidate_code_to_audit: str | None = None,
 ) -> SandboxResult:
-    """Execute candidate Python function over `inputs` inside the root-safe sandbox."""
+    """Execute candidate Python function over `inputs` inside the root-safe sandbox.
+
+    When `candidate_code_to_audit` is provided, static AST safety checks run strictly on
+    `candidate_code_to_audit` (allowing trusted EvalPlus `row["test"]` harnesses to be
+    appended to `code` without false AST rejections).
+
+    When `trusted_test_harness=True`, `-S` is omitted from the isolated `-I` subprocess
+    invocation and `numpy` + `cmath` are enabled in the child import allowlist so official
+    `HumanEval+` and `MBPP+` test harnesses execute cleanly while preserving `-I`,
+    `RLIMIT_CPU=1s`, Linux `RLIMIT_AS=4GiB`, `RLIMIT_FSIZE=0`, RSS watchdog,
+    `start_new_session=True`, `os.killpg(..., SIGKILL)`, and the dedicated FD sentinel.
+    """
+    audit_code = candidate_code_to_audit if candidate_code_to_audit is not None else code
     try:
-        check_ast_safety(code, allow_class_solution=unwrap_solution)
+        check_ast_safety(audit_code, allow_class_solution=unwrap_solution)
     except ASTSafetyError as exc:
         return SandboxResult(ok=False, results=[], error=str(exc), ast_rejected=True)
 
@@ -382,6 +406,19 @@ def run_in_sandbox(
         }
     ).encode("utf-8")
 
+    child_allowed_imports = (
+        sorted(ALLOWED_IMPORTS | {"numpy", "cmath"})
+        if trusted_test_harness
+        else sorted(ALLOWED_IMPORTS)
+    )
+    python_flags = ["-I"] if trusted_test_harness else ["-I", "-S"]
+    child_env: dict[str, str] | None = None
+    if trusted_test_harness:
+        child_env = os.environ.copy()
+        child_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+        child_env.setdefault("OMP_NUM_THREADS", "1")
+        child_env.setdefault("MKL_NUM_THREADS", "1")
+
     proc: subprocess.Popen[bytes] | None = None
     timed_out = False
     rss_exceeded = False
@@ -394,16 +431,16 @@ def run_in_sandbox(
             proc = subprocess.Popen(
                 [
                     sys.executable,
-                    "-I",
-                    "-S",
+                    *python_flags,
                     runner_path,
-                    json.dumps(sorted(ALLOWED_IMPORTS)),
+                    json.dumps(child_allowed_imports),
                     SENTINEL_PREFIX,
                     str(w_fd),
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                env=child_env,
                 pass_fds=(w_fd,),
                 start_new_session=True,
                 close_fds=True,
@@ -466,10 +503,13 @@ def run_in_sandbox(
                 err_txt = ""
                 if proc.stderr is not None:
                     err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                sigxcpu = getattr(signal, "SIGXCPU", None)
+                cpu_timed_out = sigxcpu is not None and proc.returncode == -sigxcpu
                 return SandboxResult(
                     ok=False,
                     results=[],
                     error=f"NoSandboxResult(rc={proc.returncode}): {err_txt[:200]}",
+                    timed_out=cpu_timed_out,
                 )
 
             rest = raw_out[len(SENTINEL_PREFIX) :]

@@ -5,12 +5,15 @@ Implements ALL mathematical & algorithmic controls:
    division and NO per-sequence length bias (normalize by constant G * L_max), beta_KL = 0.
 2. Faithful NOPO (arXiv:2611.17287, Xu et al. Nov 2026):
    - Treats non-falsified positives (r_i = 1) as unlabeled (zero gradient weight).
-   - Updates ONLY verified negatives (r_i = 0) via reference-relative negative suppression:
-       L_NOPO(theta) = (1 / G) * sum_{i: r_i == 0} (2 * p_pos) * mean_t softplus(beta * (log pi_theta(y_{i,t}) - log pi_0(y_{i,t})))
-     where p_pos = (1/G) * sum_j r_j is the non-falsified group-level adapter!
-   - Factor `2` ensures exact unit initial gradient scale matching at pi_theta = pi_0
-     (since d/dz softplus(beta * z)|_{z=0} = 0.5 * beta, with beta=1 -> effective negative
-     advantage weight = -p_pos, matching Dr.GRPO's A_hat_i = 0 - p_pos identically!).
+   - Updates ONLY verified negatives (r_i = 0) via sequence-level reference-relative suppression:
+       delta_seq_i = mean_{t: m_{i,t}=1} (log pi_theta(y_{i,t}) - log pi_0(y_{i,t}))
+       L_NOPO(theta) = (1 / (B * L_max)) * sum_{i: r_i == 0} L_i * (2 * p_pos_i / beta) * softplus(beta * delta_seq_i)
+     where p_pos_i = (1/G) * sum_{j in group(i)} r_j is the non-falsified group-level adapter
+     precomputed across the full batch before microbatching!
+   - Sequence-level delta_seq_i automatically attenuates shared boilerplate syntax tokens once
+     a negative sequence is suppressed, while factor `2 * L_i` ensures exact unit initial per-token
+     gradient scale matching at pi_theta = pi_0 (dL/d log pi_theta(y_{i,t}) = +p_pos_i / (B * L_max),
+     matching Dr.GRPO's A_hat_i = 0 - p_pos_i identically with zero length bias!).
 3. Strict Spec-Disjoint Sampling for `Popperian-Dual` (400 train_syn + 400 train_ref) and
    `Syn+Exec` (400 train_syn + 400 train_ref paired with 50/50 agreeing/disagreeing Joint T_exec).
 4. P0-G5 Trajectory-Envelope Checkpointing at steps {0, 20, 40, 50, 75, 100} plus empirical
@@ -171,31 +174,76 @@ def torch_dr_grpo_step_loss(
     return per_tok.sum() / denom
 
 
+def compute_group_p_pos(rewards: Sequence[float], group_size: int) -> np.ndarray:
+    """Compute per-sample group-level non-falsified rate `p_pos` across a full rollout batch.
+
+    Always call on the full batch (`batch_prompts * group_size`) BEFORE microbatching so
+    `torch_nopo_step_loss` remains exact even when `micro_bs < group_size`.
+    """
+    r = np.asarray(rewards, dtype=np.float64)
+    if r.size == 0:
+        return r
+    if group_size <= 0 or r.size % group_size != 0:
+        raise ValueError(f"len(rewards)={r.size} must be divisible by positive group_size={group_size}")
+    r_grouped = r.reshape(-1, group_size)
+    return np.broadcast_to(r_grouped.mean(axis=-1, keepdims=True), r_grouped.shape).reshape(-1).copy()
+
+
 def torch_nopo_step_loss(
     logp_new: Any,
     logp_ref: Any,
     rewards: Any,
     completion_mask: Any,
-    group_size: int,
-    max_completion_tokens: int,
+    p_pos: Any | None = None,
+    max_completion_tokens: int = 384,
     beta: float = 1.0,
+    *,
+    group_size: int | None = None,
 ) -> Any:
-    """Faithful NOPO (arXiv:2611.17287) PyTorch loss with non-falsified group adapter.
+    """Faithful sequence-level NOPO (arXiv:2611.17287) PyTorch loss with precomputed `p_pos`.
 
-    - `rewards` shape `(B,)` binary {0, 1}, grouped in contiguous chunks of `group_size`.
-    - Only verified negatives (`r_i == 0`) contribute; non-falsified positives have weight 0.
-    - Normalized by constant `B * max_completion_tokens` for exact length-bias parity with Dr.GRPO.
+    - `p_pos` has shape `(B,)` and is precomputed across the full rollout batch BEFORE
+      microbatching, so microbatching with `micro_bs < group_size` never crashes.
+    - `rewards` shape `(B,)` binary {0, 1}. Only verified negatives (`r_i == 0`) contribute;
+      non-falsified positives (`r_i == 1`) have exact zero gradient weight.
+    - Uses sequence-level mean log-ratio `delta_seq` so shared boilerplate syntax tokens
+      automatically attenuate once the negative sequence is suppressed.
+    - Weighted by `seq_len / (B * max_completion_tokens)` so at `logp_new == logp_ref`,
+      `dL / d(logp_new[i, t]) == +p_pos[i] / (B * max_completion_tokens)`, matching Dr.GRPO's
+      per-token negative gradient scale identically with zero length bias.
     """
     import torch
     import torch.nn.functional as F
 
-    bsz = rewards.shape[0]
-    n_groups = bsz // group_size
-    r_grouped = rewards.view(n_groups, group_size)
-    p_pos = r_grouped.mean(dim=-1, keepdim=True).expand_as(r_grouped).reshape(bsz)
-    is_neg = (rewards < 0.5).to(logp_new.dtype)
-    weights = (2.0 * p_pos * is_neg / beta).unsqueeze(-1)
-    delta = torch.clamp(logp_new - logp_ref, -20.0, 20.0)
-    per_tok = weights * F.softplus(beta * delta) * completion_mask
+    if beta <= 0.0:
+        raise ValueError(f"beta must be > 0, got {beta}")
+
+    bsz = int(rewards.shape[0])
+    if bsz == 0:
+        return logp_new.sum() * 0.0
+
+    if p_pos is not None:
+        p_pos_t = torch.as_tensor(p_pos, dtype=logp_new.dtype, device=logp_new.device).reshape(bsz)
+    else:
+        if group_size is None or group_size <= 0:
+            raise ValueError("torch_nopo_step_loss requires precomputed `p_pos` or positive `group_size`.")
+        if bsz % group_size != 0:
+            raise ValueError(
+                f"Batch size {bsz} is not divisible by group_size={group_size}; "
+                "precompute per-sample `p_pos` on the full batch before microbatching."
+            )
+        n_groups = bsz // group_size
+        r_grouped = rewards.to(dtype=logp_new.dtype).reshape(n_groups, group_size)
+        p_pos_t = r_grouped.mean(dim=-1, keepdim=True).expand_as(r_grouped).reshape(bsz)
+
+    mask = completion_mask.to(dtype=logp_new.dtype)
+    seq_lens = mask.sum(dim=-1)
+    delta_seq = torch.clamp(
+        ((logp_new - logp_ref.detach()) * mask).sum(dim=-1) / seq_lens.clamp(min=1.0),
+        -20.0,
+        20.0,
+    )
+    is_neg = (rewards < 0.5).to(dtype=logp_new.dtype).reshape(bsz)
+    per_seq = (2.0 * p_pos_t * is_neg / beta) * F.softplus(beta * delta_seq) * seq_lens
     denom = float(bsz * max(1, max_completion_tokens))
-    return per_tok.sum() / denom
+    return per_seq.sum() / denom

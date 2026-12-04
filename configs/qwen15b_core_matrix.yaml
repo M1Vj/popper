@@ -13,7 +13,7 @@ max_completion_tokens: 384
 seeds: [42, 43, 44]
 epsilon_band: narrow
 # P0-G5 mandatory intermediate trajectory checkpoints for NFL envelope comparison
-trajectory_eval_steps: [0, 20, 40, 50, 75, 100]
+eval_steps: [0, 20, 40, 50, 75, 100]
 arms:
   - forward_only
   - falsify_only

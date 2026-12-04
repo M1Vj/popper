@@ -12,6 +12,7 @@ batch_prompts: 16
 group_size: 8
 max_completion_tokens: 384
 enable_thinking: false
+eval_steps: [0, 50, 100]
 arms:
   - {arm: forward_only, seeds: [42]}
   - {arm: popperian_dual, seeds: [42]}

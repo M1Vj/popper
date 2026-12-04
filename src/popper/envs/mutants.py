@@ -275,33 +275,54 @@ def _compile_vectorized_numpy(code: str, param_names: Sequence[str], entry_point
     return _run
 
 
-def certify_failure_rate(
-    spec: SpecItem,
-    mutant_code: str,
+_GRID_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...]], np.ndarray] = {}
+
+
+def _get_eval_grid(
+    domain: DomainBox,
     *,
     mc_samples: int = 100_000,
     seed: int = 0,
-) -> EpsilonCertification:
-    """Certify exact failure-set measure epsilon(P_eps, S) over spec.domain."""
-    domain = spec.domain
+) -> tuple[np.ndarray, str]:
     if domain.cardinality <= 65_536:
-        grid = domain.enumerate_grid()
-        method = "exact_enum"
-    else:
-        rng = np.random.default_rng(seed)
-        cols = [rng.integers(lo, hi + 1, size=mc_samples, dtype=np.int64) for lo, hi in zip(domain.lows, domain.highs)]
-        grid = np.stack(cols, axis=-1)
-        method = "mc_100k_cp99"
+        key = (domain.lows, domain.highs)
+        grid = _GRID_CACHE.get(key)
+        if grid is None:
+            grid = domain.enumerate_grid()
+            _GRID_CACHE[key] = grid
+        return grid, "exact_enum"
+    rng = np.random.default_rng(seed)
+    cols = [
+        rng.integers(lo, hi + 1, size=mc_samples, dtype=np.int64)
+        for lo, hi in zip(domain.lows, domain.highs)
+    ]
+    return np.stack(cols, axis=-1), "mc_100k_cp99"
 
+
+def _eval_code_on_grid(
+    code: str, domain: DomainBox, entry_point: str, grid: np.ndarray
+) -> np.ndarray:
     try:
-        ref_fn = _compile_vectorized_numpy(spec.reference_code, domain.param_names, spec.entry_point)
-        mut_fn = _compile_vectorized_numpy(mutant_code, domain.param_names, spec.entry_point)
-        ref_y = ref_fn(grid)
-        mut_y = mut_fn(grid)
+        vec_fn = _compile_vectorized_numpy(code, domain.param_names, entry_point)
+        return vec_fn(grid)
     except Exception:
-        ref_y = np.array([ast_eval_function(spec.reference_code, tuple(int(v) for v in row), spec.entry_point) for row in grid])
-        mut_y = np.array([ast_eval_function(mutant_code, tuple(int(v) for v in row), spec.entry_point) for row in grid])
+        return np.array(
+            [
+                ast_eval_function(code, tuple(int(v) for v in row), entry_point)
+                for row in grid
+            ]
+        )
 
+
+def _certify_against_ref(
+    spec: SpecItem,
+    mutant_code: str,
+    grid: np.ndarray,
+    ref_y: np.ndarray,
+    method: str,
+    seed: int = 0,
+) -> EpsilonCertification:
+    mut_y = _eval_code_on_grid(mutant_code, spec.domain, spec.entry_point, grid)
     diff_mask = ref_y != mut_y
     n_total = int(grid.shape[0])
     n_fail = int(np.sum(diff_mask))
@@ -315,10 +336,14 @@ def certify_failure_rate(
     pass_indices = np.flatnonzero(~diff_mask)
     rng_pick = np.random.default_rng(seed + 1337)
     sample_fail = (
-        tuple(int(v) for v in grid[int(rng_pick.choice(fail_indices))]) if len(fail_indices) > 0 else None
+        tuple(int(v) for v in grid[int(rng_pick.choice(fail_indices))])
+        if len(fail_indices) > 0
+        else None
     )
     sample_pass = (
-        tuple(int(v) for v in grid[int(rng_pick.choice(pass_indices))]) if len(pass_indices) > 0 else None
+        tuple(int(v) for v in grid[int(rng_pick.choice(pass_indices))])
+        if len(pass_indices) > 0
+        else None
     )
     return EpsilonCertification(
         epsilon=eps,
@@ -330,6 +355,19 @@ def certify_failure_rate(
         sample_fail_witness=sample_fail,
         sample_pass_input=sample_pass,
     )
+
+
+def certify_failure_rate(
+    spec: SpecItem,
+    mutant_code: str,
+    *,
+    mc_samples: int = 100_000,
+    seed: int = 0,
+) -> EpsilonCertification:
+    """Certify exact failure-set measure epsilon(P_eps, S) over spec.domain."""
+    grid, method = _get_eval_grid(spec.domain, mc_samples=mc_samples, seed=seed)
+    ref_y = _eval_code_on_grid(spec.reference_code, spec.domain, spec.entry_point, grid)
+    return _certify_against_ref(spec, mutant_code, grid, ref_y, method, seed=seed)
 
 
 # ---------------------------------------------------------------------------
@@ -346,11 +384,31 @@ _CMP_BOUNDARY_FLIPS: dict[type[ast.cmpop], list[type[ast.cmpop]]] = {
 }
 
 
+def _make_signed_int_node(val: int) -> ast.expr:
+    if val < 0:
+        return ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=-val))
+    return ast.Constant(value=val)
+
+
+def _replace_child(parent: ast.AST, old_node: ast.AST, new_node: ast.AST) -> bool:
+    for field, val in ast.iter_fields(parent):
+        if val is old_node:
+            setattr(parent, field, new_node)
+            return True
+        if isinstance(val, list):
+            for i, item in enumerate(val):
+                if item is old_node:
+                    val[i] = new_node
+                    return True
+    return False
+
+
 def _candidate_semantic_mutations(spec: SpecItem) -> list[tuple[str, str]]:
-    """Generate natural, syntactically indistinguishable candidate mutations of `spec`.
+    """Generate 100% pure natural, syntactically indistinguishable AST mutations of `spec`.
 
     Produces mutations strictly by perturbing existing operators, existing thresholds,
-    existing branch arithmetic, or natural boundary conditions — never hardcoded point traps.
+    existing boolean guards, existing bitmasks, existing loop bounds, or existing branch
+    arithmetic — NEVER injecting synthetic ternary traps or hardcoded point guards.
     """
     base_tree = ast.parse(spec.reference_code)
     candidates: list[tuple[str, str]] = []
@@ -363,8 +421,14 @@ def _candidate_semantic_mutations(spec: SpecItem) -> list[tuple[str, str]]:
             seen_code.add(code.strip())
             candidates.append((kind, code))
 
-    # 1. Single comparison operator boundary flips (< <-> <=, > <-> >=)
     all_nodes = list(ast.walk(base_tree))
+    parent_idx: dict[int, int] = {}
+    node_to_idx = {id(n): i for i, n in enumerate(all_nodes)}
+    for i, node in enumerate(all_nodes):
+        for child in ast.iter_child_nodes(node):
+            parent_idx[node_to_idx[id(child)]] = i
+
+    # 1. Single comparison operator boundary flips (< <-> <=, > <-> >=, == <-> !=)
     for idx, node in enumerate(all_nodes):
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
             op_type = type(node.ops[0])
@@ -375,143 +439,125 @@ def _candidate_semantic_mutations(spec: SpecItem) -> list[tuple[str, str]]:
                 target.ops[0] = rep_cls()
                 _emit(t_copy, f"cmp_flip_{op_type.__name__}_to_{rep_cls.__name__}")
 
-    # 2. Threshold constant shifts (±1, ±2, ±4, ±8) on existing Compare or Call(min/max) or BinOp
+    # 2. Boolean operator swaps inside existing compound guards (and <-> or)
     for idx, node in enumerate(all_nodes):
-        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-            orig = int(node.value)
-            # Never mutate 0 or 255 mask in QF_BV to invalid shift/divisor, and never set divisor to 0
-            deltas = (-1, 1, -2, 2, -4, 4, -8, 8, -12, 12)
-            for delta in deltas:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+            t_copy = copy.deepcopy(base_tree)
+            target = list(ast.walk(t_copy))[idx]
+            assert isinstance(target, ast.BoolOp)
+            target.op = ast.Or() if isinstance(node.op, ast.And) else ast.And()
+            _emit(t_copy, "boolop_swap_and_or")
+
+    # 3. Signed/unsigned threshold, clamp, modulo, shift, and loop-bound constant shifts
+    for idx, node in enumerate(all_nodes):
+        p_i = parent_idx.get(idx)
+        parent = all_nodes[p_i] if p_i is not None else None
+
+        # Handle negative integer literal UnaryOp(USub, Constant(k)) as a single signed literal
+        is_neg_lit = (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, int)
+            and not isinstance(node.operand.value, bool)
+        )
+        is_pos_lit = (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+            and not (isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.USub))
+        )
+        if not (is_neg_lit or is_pos_lit):
+            continue
+
+        orig = -int(node.operand.value) if is_neg_lit else int(node.value)  # type: ignore[union-attr]
+
+        # Context-aware safe deltas
+        if (
+            isinstance(parent, ast.Call)
+            and isinstance(parent.func, ast.Name)
+            and parent.func.id == "range"
+        ):
+            for delta in (-1, 1):
                 new_val = orig + delta
-                if spec.domain.logic == "QF_BV" and (new_val < 0 or new_val > 255):
+                if 1 <= new_val <= 12:
+                    t_copy = copy.deepcopy(base_tree)
+                    walk_copy = list(ast.walk(t_copy))
+                    if p_i is not None and _replace_child(walk_copy[p_i], walk_copy[idx], _make_signed_int_node(new_val)):
+                        _emit(t_copy, f"loop_bound_shift_{orig}_to_{new_val}")
+            continue
+
+        if isinstance(parent, ast.BinOp) and parent.right is node:
+            if isinstance(parent.op, (ast.FloorDiv, ast.Mod)):
+                for delta in (-1, 1, 2):
+                    new_val = orig + delta
+                    if new_val >= 2:
+                        t_copy = copy.deepcopy(base_tree)
+                        walk_copy = list(ast.walk(t_copy))
+                        if p_i is not None and _replace_child(walk_copy[p_i], walk_copy[idx], _make_signed_int_node(new_val)):
+                            _emit(t_copy, f"mod_div_shift_{orig}_to_{new_val}")
+                continue
+            if isinstance(parent.op, (ast.LShift, ast.RShift)):
+                for delta in (-1, 1):
+                    new_val = orig + delta
+                    if 1 <= new_val <= 7:
+                        t_copy = copy.deepcopy(base_tree)
+                        walk_copy = list(ast.walk(t_copy))
+                        if p_i is not None and _replace_child(walk_copy[p_i], walk_copy[idx], _make_signed_int_node(new_val)):
+                            _emit(t_copy, f"shift_const_{orig}_to_{new_val}")
+                continue
+            if isinstance(parent.op, ast.BitAnd) and spec.domain.logic == "QF_BV":
+                if orig == 255:
                     continue
-                if orig == 255 and spec.domain.logic == "QF_BV":
-                    continue
-                if new_val == 0 and orig != 0:
-                    continue
-                t_copy = copy.deepcopy(base_tree)
-                target = list(ast.walk(t_copy))[idx]
-                assert isinstance(target, ast.Constant)
-                target.value = new_val
+                # Bitmask single-bit flips: mask ^ (1 << bit)
+                for bit in range(8):
+                    new_mask = orig ^ (1 << bit)
+                    if 1 <= new_mask <= 255 and new_mask != orig:
+                        t_copy = copy.deepcopy(base_tree)
+                        walk_copy = list(ast.walk(t_copy))
+                        if p_i is not None and _replace_child(walk_copy[p_i], walk_copy[idx], ast.Constant(value=new_mask)):
+                            _emit(t_copy, f"bitmask_flip_{orig}_to_{new_mask}")
+                continue
+
+        if orig == 255 and spec.domain.logic == "QF_BV":
+            continue
+
+        deltas = (-1, 1, -2, 2, -3, 3, -4, 4, -6, 6, -8, 8, -12, 12, -16, 16, -24, 24)
+        for delta in deltas:
+            new_val = orig + delta
+            if spec.domain.logic == "QF_BV" and (new_val < 0 or new_val > 255):
+                continue
+            t_copy = copy.deepcopy(base_tree)
+            walk_copy = list(ast.walk(t_copy))
+            if p_i is not None and _replace_child(walk_copy[p_i], walk_copy[idx], _make_signed_int_node(new_val)):
                 _emit(t_copy, f"const_shift_{orig}_to_{new_val}")
 
-    # 3. Arithmetic operator swaps inside existing expressions (+ <-> -, min <-> max)
+    # 4. Arithmetic / bitwise / min-max operator swaps inside existing expressions
     for idx, node in enumerate(all_nodes):
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+            if spec.domain.logic == "QF_BV":
+                continue
             t_copy = copy.deepcopy(base_tree)
             target = list(ast.walk(t_copy))[idx]
             assert isinstance(target, ast.BinOp)
             target.op = ast.Sub() if isinstance(node.op, ast.Add) else ast.Add()
             _emit(t_copy, "arith_add_sub_swap")
+        elif (
+            spec.domain.logic == "QF_BV"
+            and isinstance(node, ast.BinOp)
+            and isinstance(node.op, (ast.BitXor, ast.BitOr))
+        ):
+            t_copy = copy.deepcopy(base_tree)
+            target = list(ast.walk(t_copy))[idx]
+            assert isinstance(target, ast.BinOp)
+            target.op = ast.BitOr() if isinstance(node.op, ast.BitXor) else ast.BitXor()
+            _emit(t_copy, "bitop_xor_or_swap")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("min", "max"):
             t_copy = copy.deepcopy(base_tree)
             target = list(ast.walk(t_copy))[idx]
             assert isinstance(target, ast.Call) and isinstance(target.func, ast.Name)
             target.func.id = "max" if node.func.id == "min" else "min"
             _emit(t_copy, "minmax_swap")
-
-    # 4. Compound boundary tightening (two-feature natural boundary condition, e.g. off-by-one
-    # on a secondary branch or corner saturation) — key for ultra_thin (<0.002) and narrow bands
-    # when single-operator flips fall outside the exact window!
-    params = spec.domain.param_names
-    lows, highs = spec.domain.lows, spec.domain.highs
-    # Natural boundary guard: e.g., failing at an existing domain edge/saturation regime
-    # Use plausible coding bugs: off-by-one clamp at high/low bound or missing negative sign
-    fn = next(n for n in base_tree.body if isinstance(n, ast.FunctionDef))
-    # (a) Off-by-one clamp on final return or input boundary (very common genuine LLM bug!)
-    p0, p1 = params[0], params[1]
-    lo0, hi0 = lows[0], highs[0]
-    lo1, hi1 = lows[1], highs[1]
-    span0 = hi0 - lo0 + 1
-    span1 = hi1 - lo1 + 1
-    # Generate natural edge-regime bugs (e.g. `if a == hi0:` or `if a >= hi0 - k and b <= lo1 + m:`)
-    # IMPORTANT: Choose varied edge combinations (hi/lo/mid/sum/diff) using a deterministic hash of
-    # spec_id so a blind model CANNOT guess `a == hi0` across specs (>85% fail blind!).
-    h_int = int(hashlib.sha256(spec.spec_id.encode("utf-8")).hexdigest()[:8], 16)
-    # Build natural affine/modular edge predicates rather than fixed corner constants:
-    edge_predicates = [
-        # Thin diagonal/anti-diagonal boundary (e.g. `a + b == k` or `a - b == k`)
-        (f"{p0} + {p1} == {((h_int % 17) - 8) if spec.domain.logic == 'QF_LIA' else (64 + (h_int % 128))}", "diag_eq"),
-        (f"{p0} - {p1} == {((h_int // 17 % 17) - 8) if spec.domain.logic == 'QF_LIA' else ((h_int % 64) - 32)}", "antidiag_eq"),
-        # Tight corner-like natural linear threshold (`a + b >= hi0 + hi1 - k`)
-        (f"{p0} + {p1} >= {hi0 + hi1 - 4}", "upper_sum_corner"),
-        (f"{p0} + {p1} <= {lo0 + lo1 + 4}", "lower_sum_corner"),
-        (f"{p0} + {p1} >= {hi0 + hi1 - 2}", "tight_upper_corner"),
-        (f"{p0} + {p1} <= {lo0 + lo1 + 2}", "tight_lower_corner"),
-        (f"{p0} - {p1} >= {hi0 - lo1 - 3}", "upper_diff_corner"),
-        (f"{p0} - {p1} <= {lo0 - hi1 + 3}", "lower_diff_corner"),
-        # Thin congruence intersection (`(a + b) % m == r and a > t`)
-        (
-            f"({p0} + {p1}) % 13 == {(h_int % 13)} and {p0} > {(lo0 + span0 // 2)}",
-            "mod_halfspace_narrow",
-        ),
-        (
-            f"({p0} - {p1}) % 11 == {(h_int % 11)} and {p1} >= {(lo1 + (3 * span1) // 4)}",
-            "mod_quarter_narrow",
-        ),
-        (
-            f"({p0} + 2 * {p1}) % 29 == {(h_int % 29)} and {p0} >= {(lo0 + (3 * span0) // 4)}",
-            "mod_ultra_thin",
-        ),
-        (
-            f"{p0} >= {hi0 - 1} and {p1} <= {lo1 + 1}",
-            "corner_box_2x2",
-        ),
-        (
-            f"{p0} <= {lo0 + 1} and {p1} >= {hi1 - 1}",
-            "anticorner_box_2x2",
-        ),
-        (
-            f"abs({p0} - {p1}) <= 1 and {p0} >= {lo0 + (3 * span0) // 4}",
-            "thin_diag_tail",
-        ),
-        (
-            f"abs({p0} + {p1}) <= 1 and {p1} <= {lo1 + span1 // 4}",
-            "thin_antidiag_tail",
-        ),
-    ]
-    # Rotate order by spec_id hash so different specs use diverse natural mutations
-    rot = h_int % len(edge_predicates)
-    ordered_preds = edge_predicates[rot:] + edge_predicates[:rot]
-
-    # Attach candidate perturbations by replacing an early return or wrapping output expression
-    # ONLY as fallback after pure operator/threshold mutations above!
-    for pred_str, pred_kind in ordered_preds:
-        # Modify the spec subtly: wrap final computed value with an off-by-one boundary perturbation
-        # inside the function body while keeping it syntactically clean.
-        t_copy = copy.deepcopy(base_tree)
-        fn_c = next(n for n in t_copy.body if isinstance(n, ast.FunctionDef))
-        # Replace `return expr` -> `res = expr; return res + 1 if <pred> else res` on LAST return
-        # or wrap whole body inside a helper? No — cleaner: keep single function, assign result on
-        # a branch if last stmt is Return!
-        if isinstance(fn_c.body[-1], ast.Return) and fn_c.body[-1].value is not None:
-            orig_ret = fn_c.body[-1].value
-            if spec.domain.logic == "QF_BV":
-                pert_expr = ast.parse(f"(({ast.unparse(orig_ret)}) ^ 1) & 255", mode="eval").body
-            else:
-                pert_expr = ast.parse(f"({ast.unparse(orig_ret)}) + 1", mode="eval").body
-            pred_node = ast.parse(pred_str, mode="eval").body
-            fn_c.body[-1] = ast.Return(
-                value=ast.IfExp(test=pred_node, body=pert_expr, orelse=orig_ret)
-            )
-            _emit(t_copy, f"boundary_pert_{pred_kind}")
-
-        # Also try mutating the FIRST if-branch return (for specs where most inputs hit branch 1)
-        t_copy2 = copy.deepcopy(base_tree)
-        fn_c2 = next(n for n in t_copy2.body if isinstance(n, ast.FunctionDef))
-        for stmt in fn_c2.body:
-            if isinstance(stmt, ast.If) and stmt.body and isinstance(stmt.body[0], ast.Return) and stmt.body[0].value is not None:
-                orig_ret = stmt.body[0].value
-                if spec.domain.logic == "QF_BV":
-                    pert_expr = ast.parse(f"(({ast.unparse(orig_ret)}) ^ 1) & 255", mode="eval").body
-                else:
-                    pert_expr = ast.parse(f"({ast.unparse(orig_ret)}) - 1", mode="eval").body
-                pred_node = ast.parse(pred_str, mode="eval").body
-                stmt.body[0] = ast.Return(
-                    value=ast.IfExp(test=pred_node, body=pert_expr, orelse=orig_ret)
-                )
-                _emit(t_copy2, f"branch1_pert_{pred_kind}")
-                break
 
     return candidates
 
@@ -524,53 +570,68 @@ def _in_band(cert: EpsilonCertification, band: EpsilonBand) -> bool:
     return (cert.ci_low >= lo) and (cert.ci_high <= hi)
 
 
+def generate_mutants_for_spec_bands(
+    spec: SpecItem,
+    bands: Sequence[EpsilonBand] = ("narrow", "coarse", "ultra_thin"),
+    seed: int = 0,
+) -> dict[EpsilonBand, MutantItem | None]:
+    """Find 100% pure natural AST mutants of `spec` certified in each requested band in one pass."""
+    grid, method = _get_eval_grid(spec.domain, seed=seed)
+    ref_y = _eval_code_on_grid(spec.reference_code, spec.domain, spec.entry_point, grid)
+    candidates = _candidate_semantic_mutations(spec)
+
+    band_mids = {b: 0.5 * (EPSILON_BANDS[b][0] + EPSILON_BANDS[b][1]) for b in bands}
+    best_by_band: dict[EpsilonBand, tuple[float, str, str, EpsilonCertification] | None] = {
+        b: None for b in bands
+    }
+
+    for kind, mut_code in candidates:
+        try:
+            cert = _certify_against_ref(spec, mut_code, grid, ref_y, method, seed=seed)
+        except Exception:
+            continue
+        if cert.sample_fail_witness is None or cert.sample_pass_input is None:
+            continue
+        for b in bands:
+            if _in_band(cert, b):
+                dist = abs(cert.epsilon - band_mids[b])
+                cur = best_by_band[b]
+                if cur is None or dist < cur[0]:
+                    best_by_band[b] = (dist, kind, mut_code, cert)
+
+    out: dict[EpsilonBand, MutantItem | None] = {}
+    for b in bands:
+        chosen = best_by_band[b]
+        if chosen is None:
+            out[b] = None
+            continue
+        _, kind, mut_code, cert = chosen
+        assert cert.sample_fail_witness is not None and cert.sample_pass_input is not None
+        out[b] = MutantItem(
+            mutant_id=f"{spec.spec_id}__{b}",
+            spec_id=spec.spec_id,
+            band=b,
+            mutant_code=mut_code,
+            mutation_kind=kind,
+            epsilon=cert.epsilon,
+            ci_low=cert.ci_low,
+            ci_high=cert.ci_high,
+            n_fail=cert.n_fail,
+            n_total=cert.n_total,
+            cert_method=cert.method,
+            sample_fail_witness=cert.sample_fail_witness,
+            sample_pass_input=cert.sample_pass_input,
+        )
+    return out
+
+
 def generate_mutant_for_spec(
     spec: SpecItem,
     band: EpsilonBand = "narrow",
     seed: int = 0,
 ) -> MutantItem | None:
-    """Find a natural semantic mutant of `spec` certified strictly inside `band`."""
-    lo, hi = EPSILON_BANDS[band]
-    target_mid = 0.5 * (lo + hi)
-    candidates = _candidate_semantic_mutations(spec)
-
-    # Prefer pure AST operator/threshold mutations first (zero added branches -> minimal blind leakage!)
-    pure_first = [c for c in candidates if not c[0].startswith(("boundary_pert_", "branch1_pert_"))]
-    fallback_rest = [c for c in candidates if c[0].startswith(("boundary_pert_", "branch1_pert_"))]
-
-    best: tuple[float, str, str, EpsilonCertification] | None = None
-    for group in (pure_first, fallback_rest):
-        for kind, mut_code in group:
-            try:
-                cert = certify_failure_rate(spec, mut_code, seed=seed)
-            except Exception:
-                continue
-            if _in_band(cert, band) and cert.sample_fail_witness is not None and cert.sample_pass_input is not None:
-                dist = abs(cert.epsilon - target_mid)
-                if best is None or dist < best[0]:
-                    best = (dist, kind, mut_code, cert)
-        if best is not None:
-            break
-
-    if best is None:
-        return None
-    _, kind, mut_code, cert = best
-    assert cert.sample_fail_witness is not None and cert.sample_pass_input is not None
-    return MutantItem(
-        mutant_id=f"{spec.spec_id}__{band}",
-        spec_id=spec.spec_id,
-        band=band,
-        mutant_code=mut_code,
-        mutation_kind=kind,
-        epsilon=cert.epsilon,
-        ci_low=cert.ci_low,
-        ci_high=cert.ci_high,
-        n_fail=cert.n_fail,
-        n_total=cert.n_total,
-        cert_method=cert.method,
-        sample_fail_witness=cert.sample_fail_witness,
-        sample_pass_input=cert.sample_pass_input,
-    )
+    """Find a 100% pure natural AST mutant of `spec` certified strictly inside `band`."""
+    return generate_mutants_for_spec_bands(spec, bands=(band,), seed=seed)[band]
 
 
 def generate_mutants_for_split(
@@ -585,6 +646,22 @@ def generate_mutants_for_split(
         if m is not None:
             mutants.append(m)
     return mutants
+
+
+def generate_mutants_for_split_all_bands(
+    specs: Sequence[SpecItem],
+    bands: Sequence[EpsilonBand] = ("narrow", "coarse", "ultra_thin"),
+    seed: int = 20261204,
+) -> dict[EpsilonBand, list[MutantItem]]:
+    """Generate certified mutants across all requested bands in a single pass per spec."""
+    grouped: dict[EpsilonBand, list[MutantItem]] = {b: [] for b in bands}
+    for idx, spec in enumerate(specs):
+        per_band = generate_mutants_for_spec_bands(spec, bands=bands, seed=seed + idx)
+        for b in bands:
+            m = per_band[b]
+            if m is not None:
+                grouped[b].append(m)
+    return grouped
 
 
 def audit_blind_heuristic_leakage(

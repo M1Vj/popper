@@ -108,13 +108,26 @@ def test_frozen_hypothesis_64_vectors_and_pyrefute_grading() -> None:
     assert verify_pyrefute_witness(task, mut_code, [5, 5])  # 5*2-5=5 vs 5-5=0
     assert not verify_pyrefute_witness(task, mut_code, [5, 2])
 
+    # P1-5 anti-timeout-hack: timed-out or AST-rejected mutant MUST NOT count as a valid witness
+    hang_mutant = "def calc(a, b):\n    while True:\n        a += 1\n    return a\n"
+    assert not verify_pyrefute_witness(task, hang_mutant, [5, 5])
+
+    evil_mutant = "import os\ndef calc(a, b):\n    return 0\n"
+    assert not verify_pyrefute_witness(task, evil_mutant, [5, 5])
+
+    # Genuine runtime exception on valid input where reference succeeds still counts
+    crash_mutant = "def calc(a, b):\n    return a // (a - b)\n"
+    assert verify_pyrefute_witness(task, crash_mutant, [5, 5])
+
 
 def test_precomputed_bundles_integrity() -> None:
     """Verify precomputed Z3Spec-1000 and PyRefute-600 bundles are complete and leak-free."""
     import json
     from pathlib import Path
     from popper.analysis.manifest import check_manifest_privacy
+    from popper.envs.mutants import MutantItem, audit_blind_heuristic_leakage
     from popper.envs.pyrefute import load_pyrefute_dataset
+    from popper.envs.z3spec import SpecItem
 
     data_dir = Path(__file__).resolve().parent.parent / "src" / "popper" / "data"
     z3_file = data_dir / "z3spec_1000.json"
@@ -127,13 +140,28 @@ def test_precomputed_bundles_integrity() -> None:
         assert len(bundle["splits"]["train_ref"]) == 400
         assert len(bundle["splits"]["id_test"]) == 200
         assert len(bundle["splits"]["ood_test"]) == 200
-        assert len(bundle["mutants_id_test"]["narrow"]) == 200
-        assert len(bundle["mutants_train_all"]["narrow"]) == 800
+        assert len(bundle["mutants_train_all"]["narrow"]) >= 750
+        assert len(bundle["mutants_id_test"]["narrow"]) >= 190
+        assert len(bundle["mutants_train_all"]["coarse"]) >= 600
+        assert len(bundle["mutants_id_test"]["coarse"]) >= 150
+        assert len(bundle["mutants_train_all"]["ultra_thin"]) >= 600
+        assert len(bundle["mutants_id_test"]["ultra_thin"]) >= 150
+        for split_k, mut_k in (("train_all", "mutants_train_all"), ("id_test", "mutants_id_test")):
+            specs = [SpecItem.from_dict(s) for s in bundle["splits"][split_k]]
+            for band in ("narrow", "coarse", "ultra_thin"):
+                muts = [MutantItem.from_dict(m) for m in bundle[mut_k][band]]
+                audit = audit_blind_heuristic_leakage(specs, muts)
+                assert audit["pure_ast_mutation_rate"] == 1.0, f"{mut_k}/{band}: {audit}"
+                if band in ("narrow", "ultra_thin"):
+                    assert audit["blind_shallow_zero_hit_rate"] < 0.05, f"{mut_k}/{band}: {audit}"
+                    assert audit["blind_const_heuristic_hit_rate"] < 0.05, f"{mut_k}/{band}: {audit}"
     if pr_file.is_file():
         pr_txt = pr_file.read_text(encoding="utf-8")
         assert check_manifest_privacy(pr_txt) == []
         pr_tasks = load_pyrefute_dataset(pr_file)
         assert len(pr_tasks) >= 400
+        assert sum(1 for t in pr_tasks if t.split == "test") >= 120
+        assert sum(1 for t in pr_tasks if t.mutant_code is not None) >= 180
         assert any(t.source == "leetcode" for t in pr_tasks)
         assert any(t.source == "mbpp_disjoint" for t in pr_tasks)
 

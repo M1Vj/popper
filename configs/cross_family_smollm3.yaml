@@ -13,6 +13,7 @@ group_size: 8
 max_completion_tokens: 384
 enable_thinking: false
 system_override_static_date: "01 January 2026"
+eval_steps: [0, 50, 100]
 arms:
   - {arm: forward_only, seeds: [42, 43]}
   - {arm: falsify_only, seeds: [42, 43]}

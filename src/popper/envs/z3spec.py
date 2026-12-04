@@ -430,7 +430,10 @@ class _Z3Lowerer:
     def __init__(self, domain: DomainBox, var_prefix: str = "v") -> None:
         self.domain = domain
         self.logic = domain.logic
-        self.bv_width = domain.bv_width
+        # P0-7a: Widen internal QF_BV lowering from BitVec(8) to BitVec(16) (keeping
+        # input bounds [0, 255] and explicit `& 255` masks exact) so intermediate sums
+        # like `((a + b + 6) >> 1) & 255` never wrap mod 256 differently from Python ints.
+        self.bv_width = max(16, domain.bv_width * 2) if domain.logic == "QF_BV" else domain.bv_width
         self.var_prefix = var_prefix
         self.extra_constraints: list[z3.BoolRef] = []
         self._fresh_counter = 0
@@ -441,7 +444,11 @@ class _Z3Lowerer:
 
     def _const(self, val: int) -> Any:
         if self.logic == "QF_BV":
-            return z3.BitVecVal(val & ((1 << self.bv_width) - 1), self.bv_width)
+            if val < 0 or val >= (1 << self.bv_width):
+                raise UnsupportedASTError(
+                    f"QF_BV constant out of unsigned {self.bv_width}-bit range: {val}"
+                )
+            return z3.BitVecVal(val, self.bv_width)
         return z3.IntVal(val)
 
     def _as_bool(self, val: Any) -> z3.BoolRef:
@@ -509,6 +516,8 @@ class _Z3Lowerer:
         if isinstance(node, ast.UnaryOp):
             v = self._lower_expr(node.operand, env)
             if isinstance(node.op, ast.USub):
+                if self.logic == "QF_BV":
+                    raise UnsupportedASTError("Unary negation unsupported in unsigned QF_BV")
                 val = self._as_val(v)
                 if self.logic == "QF_LIA" and z3.is_int_value(val):
                     return z3.IntVal(-val.as_long())
@@ -562,8 +571,12 @@ class _Z3Lowerer:
                 if isinstance(node.op, ast.BitXor):
                     return lval ^ rval
                 if isinstance(node.op, ast.LShift):
+                    if not z3.is_bv_value(rval) or rval.as_long() > 8:
+                        raise UnsupportedASTError("Left shift out of safe 16-bit QF_BV bounds")
                     return lval << rval
                 if isinstance(node.op, ast.RShift):
+                    if not z3.is_bv_value(rval) or rval.as_long() >= self.bv_width:
+                        raise UnsupportedASTError("Right shift out of safe QF_BV bounds")
                     return z3.LShR(lval, rval)
             raise UnsupportedASTError(f"Unsupported binop {type(node.op).__name__} in {self.logic}")
 
@@ -855,10 +868,11 @@ def verify_synthesis(
         solver.set("timeout", z3_timeout_ms)
 
         if domain.logic == "QF_BV":
-            z3_vars = [z3.BitVec(name, domain.bv_width) for name in domain.param_names]
+            internal_bv_width = max(16, domain.bv_width * 2)
+            z3_vars = [z3.BitVec(name, internal_bv_width) for name in domain.param_names]
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
-                solver.add(z3.UGE(v, z3.BitVecVal(lo, domain.bv_width)))
-                solver.add(z3.ULE(v, z3.BitVecVal(hi, domain.bv_width)))
+                solver.add(z3.UGE(v, z3.BitVecVal(lo, internal_bv_width)))
+                solver.add(z3.ULE(v, z3.BitVecVal(hi, internal_bv_width)))
         else:
             z3_vars = [z3.Int(name) for name in domain.param_names]
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
@@ -970,12 +984,17 @@ def verify_witness(
 # ---------------------------------------------------------------------------
 
 
+def _nonzero_int(rng: np.random.Generator, lo: int, hi: int) -> int:
+    val = int(rng.integers(lo, hi))
+    return val if val != 0 else 1
+
+
 def _gen_piecewise_lia(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
     if ood:
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
-        t1 = int(rng.integers(-8, 9))
-        t2 = int(rng.integers(-6, 7))
-        t3 = int(rng.integers(-10, 11))
+        t1 = _nonzero_int(rng, -8, 9)
+        t2 = _nonzero_int(rng, -6, 7)
+        t3 = _nonzero_int(rng, -10, 11)
         c1, c2 = int(rng.choice([-3, -2, -1, 1, 2, 3])), int(rng.choice([-2, -1, 1, 2]))
         bias1, bias2, bias3 = int(rng.integers(-5, 6)), int(rng.integers(-5, 6)), int(rng.integers(-5, 6))
         code = (
@@ -998,24 +1017,25 @@ def _gen_piecewise_lia(rng: np.random.Generator, spec_id: str, split: str, ood: 
         )
         depth = 3
     else:
-        domain = DomainBox(("a", "b"), (-32, -32), (31, 31), logic="QF_LIA")
-        t1 = int(rng.integers(-16, 17))
-        t2 = int(rng.integers(-14, 15))
+        domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
+        t1 = _nonzero_int(rng, -48, 49)
+        t2 = int(rng.integers(-64, -12))
+        t3 = _nonzero_int(rng, -40, 41)
         c1 = int(rng.choice([-3, -2, 2, 3]))
         c2 = int(rng.choice([-2, -1, 1, 2]))
-        bias1, bias2, bias3 = int(rng.integers(-7, 8)), int(rng.integers(-7, 8)), int(rng.integers(-7, 8))
+        bias1, bias2, bias3 = int(rng.integers(-9, 10)), int(rng.integers(-9, 10)), int(rng.integers(-9, 10))
         code = (
             "def solve(a, b):\n"
-            f"    if a + b >= {t1}:\n"
+            f"    if a + b >= {t1} and a - b <= {t2}:\n"
             f"        return {c1} * a - b + {bias1}\n"
-            f"    elif a - b < {t2}:\n"
+            f"    elif a - b < {t3}:\n"
             f"        return a + {c2} * b + {bias2}\n"
             f"    return abs(a) + min(a, b) + {bias3}\n"
         )
         desc = (
             f"Implement `solve(a, b)` for {domain.describe()}:\n"
-            f"- If `a + b >= {t1}`, return `{c1} * a - b + {bias1}`.\n"
-            f"- Else if `a - b < {t2}`, return `a + {c2} * b + {bias2}`.\n"
+            f"- If `a + b >= {t1}` and `a - b <= {t2}`, return `{c1} * a - b + {bias1}`.\n"
+            f"- Else if `a - b < {t3}`, return `a + {c2} * b + {bias2}`.\n"
             f"- Otherwise return `abs(a) + min(a, b) + {bias3}`."
         )
         depth = 2
@@ -1024,12 +1044,13 @@ def _gen_piecewise_lia(rng: np.random.Generator, spec_id: str, split: str, ood: 
 
 def _gen_modular_arith(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
     m1 = int(rng.choice([3, 4, 5, 6, 7]))
-    m2 = int(rng.choice([3, 5, 7]))
+    m2 = int(rng.choice([3, 4, 5]))
     rem_t = int(rng.integers(0, m1))
-    bias1, bias2 = int(rng.integers(-6, 7)), int(rng.integers(-6, 7))
+    rem2 = int(rng.integers(0, m2))
+    bias1, bias2, bias3 = int(rng.integers(-8, 9)), int(rng.integers(-8, 9)), int(rng.integers(-8, 9))
     if ood:
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
-        thresh = int(rng.integers(-6, 7))
+        thresh = _nonzero_int(rng, -6, 7)
         code = (
             "def solve(a, b, c):\n"
             f"    q = (a - b) // {m1}\n"
@@ -1049,21 +1070,25 @@ def _gen_modular_arith(rng: np.random.Generator, spec_id: str, split: str, ood: 
         )
         depth = 3
     else:
-        domain = DomainBox(("a", "b"), (-32, -32), (31, 31), logic="QF_LIA")
-        thresh = int(rng.integers(-12, 13))
+        domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
+        thresh = _nonzero_int(rng, -48, 49)
+        thresh2 = _nonzero_int(rng, 12, 80)
         code = (
             "def solve(a, b):\n"
             f"    q = (a + b) // {m1}\n"
             f"    r = a % {m1}\n"
-            f"    if r == {rem_t} and b > {thresh}:\n"
+            f"    if r == {rem_t} and b >= {thresh}:\n"
             f"        return 2 * q - r + {bias1}\n"
-            f"    return q + (b // {m2}) + {bias2}\n"
+            f"    elif (a - b) % {m2} == {rem2} and a <= {thresh2}:\n"
+            f"        return q - (b // {m2}) + {bias2}\n"
+            f"    return q + (b // {m2}) + {bias3}\n"
         )
         desc = (
             f"Implement `solve(a, b)` for {domain.describe()} using Python floor-division `//` and modulo `%`:\n"
             f"Let `q = (a + b) // {m1}` and `r = a % {m1}`.\n"
-            f"- If `r == {rem_t}` and `b > {thresh}`, return `2 * q - r + {bias1}`.\n"
-            f"- Otherwise return `q + (b // {m2}) + {bias2}`."
+            f"- If `r == {rem_t}` and `b >= {thresh}`, return `2 * q - r + {bias1}`.\n"
+            f"- Else if `(a - b) % {m2} == {rem2}` and `a <= {thresh2}`, return `q - (b // {m2}) + {bias2}`.\n"
+            f"- Otherwise return `q + (b // {m2}) + {bias3}`."
         )
         depth = 2
     return SpecItem(spec_id, split, "modular_arith", "solve", domain, desc, code, depth)
@@ -1074,15 +1099,16 @@ def _gen_bitvector_8(rng: np.random.Generator, spec_id: str, split: str, ood: bo
     mask1 = int(rng.choice([0x0F, 0x3F, 0x55, 0xAA, 0x7F, 0xF0, 0x33]))
     mask2 = int(rng.choice([0x07, 0x1F, 0x3C, 0x66, 0x99, 0xC3]))
     sh = int(rng.choice([1, 2, 3, 4]))
-    thresh = int(rng.integers(40, 215))
+    thresh = int(rng.integers(48, 160))
     c1 = int(rng.integers(1, 31))
     if ood:
+        x_thresh = min(thresh & mask1, max(0, mask1 - 2))
         t2 = int(rng.integers(32, 224))
         code = (
             "def solve(a, b):\n"
             f"    x = ((a ^ b) & {mask1}) & 255\n"
             f"    y = ((a >> {sh}) | ((b & {mask2}) << 1)) & 255\n"
-            f"    if x > {thresh & mask1} and y >= {t2}:\n"
+            f"    if x > {x_thresh} and y >= {t2}:\n"
             f"        return ((x + y + {c1}) ^ (a & 15)) & 255\n"
             f"    elif (a & {mask2}) == (b & {mask2}):\n"
             f"        return ((a + b + {c1}) >> 1) & 255\n"
@@ -1091,24 +1117,29 @@ def _gen_bitvector_8(rng: np.random.Generator, spec_id: str, split: str, ood: bo
         desc = (
             f"Implement `solve(a, b)` for {domain.describe()} (all results masked to 8-bit unsigned `& 255`):\n"
             f"Let `x = ((a ^ b) & {mask1}) & 255` and `y = ((a >> {sh}) | ((b & {mask2}) << 1)) & 255`.\n"
-            f"- If `x > {thresh & mask1}` and `y >= {t2}`, return `((x + y + {c1}) ^ (a & 15)) & 255`.\n"
+            f"- If `x > {x_thresh}` and `y >= {t2}`, return `((x + y + {c1}) ^ (a & 15)) & 255`.\n"
             f"- Else if `(a & {mask2}) == (b & {mask2})`, return `((a + b + {c1}) >> 1) & 255`.\n"
             f"- Otherwise return `(x ^ y ^ {c1}) & 255`."
         )
         depth = 3
     else:
+        thresh2 = int(rng.integers(64, 120))
+        thresh3 = int(rng.integers(40, 200))
         code = (
             "def solve(a, b):\n"
             f"    x = (a ^ b) & {mask1}\n"
             f"    y = ((a >> {sh}) + (b & {mask2})) & 255\n"
-            f"    if (a & 255) >= {thresh}:\n"
+            f"    if a >= {thresh} and b <= {thresh2}:\n"
             f"        return (x ^ y) & 255\n"
-            f"    return ((x + y + {c1}) & 255)\n"
+            f"    elif (a & {mask2}) == (b & {mask2}) and a > {thresh3}:\n"
+            f"        return ((a + b + {c1}) >> 1) & 255\n"
+            f"    return (x + y + {c1}) & 255\n"
         )
         desc = (
             f"Implement `solve(a, b)` for {domain.describe()} (all results masked to 8-bit unsigned `& 255`):\n"
             f"Let `x = (a ^ b) & {mask1}` and `y = ((a >> {sh}) + (b & {mask2})) & 255`.\n"
-            f"- If `a >= {thresh}`, return `(x ^ y) & 255`.\n"
+            f"- If `a >= {thresh}` and `b <= {thresh2}`, return `(x ^ y) & 255`.\n"
+            f"- Else if `(a & {mask2}) == (b & {mask2})` and `a > {thresh3}`, return `((a + b + {c1}) >> 1) & 255`.\n"
             f"- Otherwise return `(x + y + {c1}) & 255`."
         )
         depth = 2
@@ -1116,12 +1147,12 @@ def _gen_bitvector_8(rng: np.random.Generator, spec_id: str, split: str, ood: bo
 
 
 def _gen_interval_clamp(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
-    lo = int(rng.integers(-20, -2))
-    hi = int(rng.integers(3, 21))
-    mid = int(rng.integers(lo + 1, hi))
     k1 = int(rng.choice([1, 2, 3]))
     k2 = int(rng.choice([1, 2]))
     if ood:
+        lo = int(rng.integers(-20, -2))
+        hi = int(rng.integers(3, 21))
+        mid = int(rng.integers(lo + 1, hi))
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
         code = (
             "def solve(a, b, c):\n"
@@ -1141,21 +1172,26 @@ def _gen_interval_clamp(rng: np.random.Generator, spec_id: str, split: str, ood:
         )
         depth = 3
     else:
-        domain = DomainBox(("a", "b"), (-32, -32), (31, 31), logic="QF_LIA")
+        lo = int(rng.integers(-56, -16))
+        hi = int(rng.integers(16, 57))
+        mid = _nonzero_int(rng, lo + 8, hi - 7)
+        t_a = int(rng.integers(16, 84))
+        lo_cut = lo + int(rng.integers(6, 14))
+        domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
         code = (
             "def solve(a, b):\n"
             f"    s = max({lo}, min({hi}, a - b))\n"
-            f"    if s > {mid}:\n"
+            f"    if s >= {mid} and a >= {t_a}:\n"
             f"        return {k1} * s - {mid}\n"
-            f"    elif s < {lo + 4}:\n"
+            f"    elif s < {lo_cut}:\n"
             f"        return {k2} * s + {hi}\n"
             f"    return s + abs(b)\n"
         )
         desc = (
             f"Implement `solve(a, b)` for {domain.describe()}:\n"
             f"First clamp `s = max({lo}, min({hi}, a - b))`.\n"
-            f"- If `s > {mid}`, return `{k1} * s - {mid}`.\n"
-            f"- Else if `s < {lo + 4}`, return `{k2} * s + {hi}`.\n"
+            f"- If `s >= {mid}` and `a >= {t_a}`, return `{k1} * s - {mid}`.\n"
+            f"- Else if `s < {lo_cut}`, return `{k2} * s + {hi}`.\n"
             f"- Otherwise return `s + abs(b)`."
         )
         depth = 2
@@ -1164,10 +1200,10 @@ def _gen_interval_clamp(rng: np.random.Generator, spec_id: str, split: str, ood:
 
 def _gen_bounded_loop(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
     n_iters = int(rng.choice([5, 6, 7])) if ood else int(rng.choice([3, 4, 5]))
-    thresh = int(rng.integers(-8, 9))
     step_add = int(rng.integers(1, 5))
     step_sub = int(rng.integers(1, 5))
     if ood:
+        thresh = _nonzero_int(rng, -8, 9)
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
         code = (
             "def solve(a, b, c):\n"
@@ -1188,7 +1224,11 @@ def _gen_bounded_loop(rng: np.random.Generator, spec_id: str, split: str, ood: b
         )
         depth = 3
     else:
-        domain = DomainBox(("a", "b"), (-32, -32), (31, 31), logic="QF_LIA")
+        thresh = _nonzero_int(rng, -24, 25)
+        post_t1 = _nonzero_int(rng, -32, 33)
+        post_t2 = int(rng.integers(-64, -12))
+        bias1 = int(rng.integers(2, 9))
+        domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
         code = (
             "def solve(a, b):\n"
             "    acc = a\n"
@@ -1197,6 +1237,8 @@ def _gen_bounded_loop(rng: np.random.Generator, spec_id: str, split: str, ood: b
             f"            acc = acc - {step_sub} - i\n"
             f"        else:\n"
             f"            acc = acc + {step_add} + i\n"
+            f"    if acc >= {post_t1} and b <= {post_t2}:\n"
+            f"        return acc + {bias1}\n"
             "    return acc\n"
         )
         desc = (
@@ -1204,7 +1246,7 @@ def _gen_bounded_loop(rng: np.random.Generator, spec_id: str, split: str, ood: b
             f"Start with `acc = a`. For `i` in `range({n_iters})` (`0` to `{n_iters - 1}`):\n"
             f"- If `acc >= b + {thresh}`, set `acc = acc - {step_sub} - i`.\n"
             f"- Otherwise set `acc = acc + {step_add} + i`.\n"
-            f"Return the final `acc`."
+            f"After the loop, if `acc >= {post_t1}` and `b <= {post_t2}`, return `acc + {bias1}`; otherwise return `acc`."
         )
         depth = 2
     return SpecItem(spec_id, split, "bounded_loop", "solve", domain, desc, code, depth)

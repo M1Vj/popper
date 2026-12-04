@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from datetime import datetime
+import importlib.util
+import json
+from pathlib import Path
 import jinja2
 import numpy as np
 import pytest
 
+from popper.analysis.manifest import validate_manifest, write_verified_manifest
 from popper.envs.z3spec import DomainBox, SpecItem
+from popper.rl.colab_runner import _compute_token_logprobs, _select_stratified_mid60_indices
 from popper.rl.dr_grpo import (
     compute_dr_grpo_advantages,
+    compute_group_p_pos,
     compute_nopo_loss_and_weights,
+    torch_dr_grpo_step_loss,
+    torch_nopo_step_loss,
     verify_joint_exec,
 )
 from popper.rl.prompts import (
@@ -124,3 +132,237 @@ def test_dr_grpo_unbiased_and_faithful_nopo_scale_matching() -> None:
     # 4. Reference-relative damping: as policy probability drops far below ref, suppression attenuates
     nopo_suppressed = compute_nopo_loss_and_weights([1, 0], [-10.0, -20.0], [-10.0, -10.0], beta=1.0)
     assert abs(nopo_suppressed["effective_advantages"][1]) < 1e-3
+
+
+def test_compute_group_p_pos_full_batch_before_microbatching() -> None:
+    """P1-1: Full-batch p_pos precomputation stays exact when sliced to micro_bs=4 < group_size=8."""
+    rewards = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    p_pos = compute_group_p_pos(rewards, group_size=8)
+    assert p_pos.shape == (16,)
+    assert np.allclose(p_pos[:8], 0.25)
+    assert np.allclose(p_pos[8:], 0.50)
+    # Second microbatch of size 4 (indices 4..7) contains ONLY negatives, yet retains group p_pos=0.25!
+    assert np.allclose(p_pos[4:8], 0.25)
+
+
+def test_torch_nopo_step_loss_microbatch_and_gradient_scale() -> None:
+    """P1-1 PyTorch test: sequence-level NOPO works at micro_bs=4 < group_size=8 & matches Dr.GRPO grad scale."""
+    torch = pytest.importorskip("torch")
+
+    # Full group of G=8: 2 positives, 6 negatives -> p_pos = 0.25 for every sample in the group
+    full_rewards = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    full_p_pos = compute_group_p_pos(full_rewards, group_size=8)
+    full_adv = compute_dr_grpo_advantages(full_rewards)
+    max_len = 64
+
+    # Test BOTH microbatches of size micro_bs=4 (< group_size=8!)
+    for mb_idx, sl in enumerate((slice(0, 4), slice(4, 8))):
+        mb_rew = torch.tensor(full_rewards[sl], dtype=torch.float32)
+        mb_p_pos = torch.tensor(full_p_pos[sl], dtype=torch.float32)
+        mb_adv = torch.tensor(full_adv[sl], dtype=torch.float32)
+
+        # Varying completion lengths (3, 5, 8, 2) to verify zero sequence-length bias!
+        mask = torch.zeros((4, 10), dtype=torch.float32)
+        for i, L in enumerate((3, 5, 8, 2)):
+            mask[i, :L] = 1.0
+
+        with torch.no_grad():
+            base_lp = torch.linspace(-2.5, -0.5, steps=40, dtype=torch.float32).reshape(4, 10)
+
+        # 1. At logp_new == logp_ref (delta_seq == 0): exact gradient match to Dr.GRPO on negatives, 0 on positives!
+        lp_nopo = base_lp.clone().requires_grad_(True)
+        loss_nopo = torch_nopo_step_loss(
+            lp_nopo,
+            base_lp,
+            mb_rew,
+            mask,
+            p_pos=mb_p_pos,
+            max_completion_tokens=max_len,
+            beta=1.0,
+        )
+        loss_nopo.backward()
+
+        lp_dr = base_lp.clone().requires_grad_(True)
+        loss_dr = torch_dr_grpo_step_loss(
+            lp_dr,
+            base_lp,
+            mb_adv,
+            mask,
+            max_completion_tokens=max_len,
+        )
+        loss_dr.backward()
+
+        expected_neg_grad = 0.25 / float(4 * max_len)
+        for i in range(4):
+            valid = mask[i] > 0.5
+            pad = ~valid
+            assert torch.allclose(lp_nopo.grad[i, pad], torch.zeros_like(lp_nopo.grad[i, pad]))
+            if mb_rew[i].item() > 0.5:
+                # Unlabeled positives must receive exact zero gradient
+                assert torch.allclose(lp_nopo.grad[i, valid], torch.zeros_like(lp_nopo.grad[i, valid]))
+            else:
+                # Verified negatives match Dr.GRPO per-token gradient to machine precision regardless of length!
+                assert torch.allclose(
+                    lp_nopo.grad[i, valid],
+                    torch.full_like(lp_nopo.grad[i, valid], expected_neg_grad),
+                    atol=1e-7,
+                )
+                assert torch.allclose(lp_nopo.grad[i, valid], lp_dr.grad[i, valid], atol=1e-7)
+
+    # 2. Sequence-level boilerplate attenuation: suppressing wrong tokens dampens untouched shared syntax tokens!
+    mb_rew = torch.tensor([0.0, 0.0, 1.0, 0.0], dtype=torch.float32)
+    mb_p_pos = torch.tensor([0.25, 0.25, 0.25, 0.25], dtype=torch.float32)
+    mask = torch.ones((4, 8), dtype=torch.float32)
+    with torch.no_grad():
+        lp_ref = torch.full((4, 8), -1.0, dtype=torch.float32)
+    # Sample 0: tokens 0..5 are untouched boilerplate (delta=0), tokens 6..7 dropped sharply (delta=-24) -> delta_seq=-6
+    lp_cur = lp_ref.clone()
+    lp_cur[0, 6:] = -25.0
+    lp_cur.requires_grad_(True)
+    loss_sup = torch_nopo_step_loss(
+        lp_cur,
+        lp_ref,
+        mb_rew,
+        mask,
+        p_pos=mb_p_pos,
+        max_completion_tokens=max_len,
+        beta=1.0,
+    )
+    loss_sup.backward()
+    base_grad = 0.25 / float(4 * max_len)
+    # Boilerplate tokens [0..5] in suppressed negative sequence 0 attenuate by > 100x automatically!
+    assert float(lp_cur.grad[0, 0].item()) < base_grad * 0.01
+    # Unsuppressed negative sequence 1 keeps full gradient
+    assert np.isclose(float(lp_cur.grad[1, 0].item()), base_grad, atol=1e-7)
+
+
+def test_stratified_mid60_indices_exact_12_per_family() -> None:
+    """P0-4: Intermediate checkpoint slice selects exact 60 items (12 per family across 5 families)."""
+    families = ("piecewise_lia", "modular_arith", "bitvector_8", "interval_clamp", "bounded_loop")
+    domain = DomainBox(("x",), (-8,), (7,), logic="QF_LIA")
+    specs = [
+        SpecItem(f"s_{i}", "id_test", families[i % 5], "solve", domain, "d", "def solve(x):\n    return x\n", 1)
+        for i in range(200)
+    ]
+    idx = _select_stratified_mid60_indices(specs, per_family=12)
+    assert len(idx) == 60
+    assert idx == list(range(0, 180, 3))
+    counts = {f: 0 for f in families}
+    for i in idx:
+        counts[specs[i].family] += 1
+    assert all(v == 12 for v in counts.values())
+
+
+def test_launch_campaign_zero_session_collisions_and_cu_backfill(tmp_path: Path) -> None:
+    """P0-6 & P1-6: 0 session-name collisions across all blocks & cu_spent manifest backfill."""
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "launch_campaign.py"
+    spec = importlib.util.spec_from_file_location("launch_campaign", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    catalog = mod._build_job_catalog("testsha")
+    all_jobs = [j for jobs in catalog.values() for j in jobs]
+    sessions = [mod._session_name_for_run(j["run_id"]) for j in all_jobs]
+    assert len(sessions) == len(set(sessions)), "Session name collision detected!"
+    assert all(len(s) <= 21 and s.startswith("pop-") for s in sessions)
+
+    # Test cu_spent lookup from lease ledger + verified SHA-256 backfill
+    fake_broker = tmp_path / "colab_lease.py"
+    fake_broker.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    ledger = tmp_path / "leases" / "cu_ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    sess = mod._session_name_for_run("b1_qwen15b_popperian_dual_s42")
+    ledger.write_text(
+        json.dumps({"session": sess, "cu_before": 100.0, "cu_after": 98.5, "cu_delta": 1.5}) + "\n"
+        + json.dumps({"session": sess, "cu_before": 98.5, "cu_after": 94.25, "cu_delta": 4.25}) + "\n",
+        encoding="utf-8",
+    )
+    cu = mod._lookup_cu_spent(str(fake_broker), sess)
+    assert cu == pytest.approx(4.25)
+
+    manifest_path = tmp_path / "b1_qwen15b_popperian_dual_s42.json"
+    initial = {
+        "run_id": "b1_qwen15b_popperian_dual_s42",
+        "git_sha": "testsha",
+        "model_id": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+        "arm": "popperian_dual",
+        "seed": 42,
+        "gpu_type": "NVIDIA A100-SXM4-40GB",
+        "cu_spent": 0.0,
+        "metrics": {},
+        "per_item_outcomes": {},
+    }
+    sha_before = write_verified_manifest(manifest_path, initial)
+    sha_after = mod._backfill_manifest_cu_spent(manifest_path, cu)
+    assert sha_after != sha_before
+    loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert loaded["cu_spent"] == pytest.approx(4.25)
+    assert loaded["content_sha256"] == sha_after
+    assert validate_manifest(loaded) == []
+
+
+def test_chunked_token_logprobs_exact_raw_ids_and_gradients() -> None:
+    """P0-5 & P1-2 PyTorch test: chunked cross-entropy logprobs/entropy/grads match full log_softmax on raw IDs."""
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    torch.manual_seed(0)
+    vocab = 32
+    emb = 16
+
+    class _TinyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, emb)
+            self.head = nn.Linear(emb, vocab)
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
+            logits = self.head(self.embed(input_ids))
+            return type("Out", (), {"logits": logits})()
+
+    class _DummyTok:
+        pad_token_id = 0
+        eos_token_id = 2
+
+    model = _TinyLM()
+    tok = _DummyTok()
+    # Two examples with exact raw prompt + completion IDs (including EOS=2 at the end!)
+    p_ids = [[1, 4, 5, 6], [1, 7, 8]]
+    c_ids = [[9, 10, 11, 12, 13, 2], [14, 15, 2]]
+
+    tok_lp, mask, mean_ent = _compute_token_logprobs(
+        model,
+        tok,
+        prompt_id_lists=p_ids,
+        completion_id_lists=c_ids,
+        requires_grad=True,
+        chunk_tokens=3,
+    )
+    assert mask.shape == (2, 9)
+    # Example 0: p_len=4, c_len=6 -> mask positions [3..9) (6 tokens including EOS=2)
+    assert int(mask[0].sum().item()) == 6
+    assert torch.all(mask[0, :3] == 0.0) and torch.all(mask[0, 3:9] == 1.0)
+    # Example 1: p_len=3, c_len=3 -> mask positions [2..5) (3 tokens including EOS=2)
+    assert int(mask[1].sum().item()) == 3
+    assert torch.all(mask[1, :2] == 0.0) and torch.all(mask[1, 2:5] == 1.0) and torch.all(mask[1, 5:] == 0.0)
+
+    # Compare against exact naive full log_softmax + gather + entropy + gradients
+    loss_chunked = -(tok_lp * mask).sum() / mask.sum()
+    loss_chunked.backward()
+    grads_chunked = [p.grad.detach().clone() for p in model.parameters()]
+
+    model.zero_grad()
+    inp = torch.tensor([[1, 4, 5, 6, 9, 10, 11, 12, 13, 2], [1, 7, 8, 14, 15, 2, 0, 0, 0, 0]], dtype=torch.long)
+    logits = model(inp).logits[:, :-1, :].float()
+    log_p = torch.log_softmax(logits, dim=-1)
+    ref_lp = log_p.gather(-1, inp[:, 1:].unsqueeze(-1)).squeeze(-1)
+    ref_ent = float(((-(log_p.exp() * log_p).sum(dim=-1) * mask).sum() / mask.sum()).item())
+    loss_ref = -(ref_lp * mask).sum() / mask.sum()
+    loss_ref.backward()
+    grads_ref = [p.grad.detach().clone() for p in model.parameters()]
+
+    assert torch.allclose(tok_lp.detach(), ref_lp.detach(), atol=1e-6)
+    assert mean_ent == pytest.approx(ref_ent, abs=1e-5)
+    for g1, g2 in zip(grads_chunked, grads_ref):
+        assert torch.allclose(g1, g2, atol=1e-6)

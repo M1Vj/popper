@@ -86,6 +86,33 @@ def test_qfbv_8bit_exact_equivalence_and_refutation() -> None:
     assert ok
 
 
+def test_qfbv_8bit_intermediate_sum_no_wraparound_soundness() -> None:
+    """P0-7a: Internal BitVec(16) lowering prevents false UNSAT on intermediate 8-bit sum overflow."""
+    domain = DomainBox(("a", "b"), (0, 0), (255, 255), logic="QF_BV", bv_width=8)
+    ref = (
+        "def solve(a, b):\n"
+        "    return ((a + b + 6) >> 1) & 255\n"
+    )
+    cand_wrap = (
+        "def solve(a, b):\n"
+        "    return (((a + b + 6) & 255) >> 1) & 255\n"
+    )
+    spec = SpecItem("bv8_wrap_reg", "test", "bitvector_8", "solve", domain, "bv8 wrap", ref, 1)
+
+    # Confirm concrete divergence at (128, 128): (262 >> 1) & 255 == 131 vs (6 >> 1) & 255 == 3
+    assert ast_eval_function(ref, (128, 128)) == 131
+    assert ast_eval_function(cand_wrap, (128, 128)) == 3
+    ok_w, _ = verify_witness(spec, cand_wrap, (128, 128))
+    assert ok_w
+
+    res = verify_synthesis(spec, cand_wrap)
+    assert not res.passed, f"Expected z3_sat refutation for 8-bit sum wrap bug, got {res}"
+    assert res.verifier == "z3_sat"
+    assert not res.used_fallback
+    assert res.counterexample is not None
+    assert ast_eval_function(ref, res.counterexample) != ast_eval_function(cand_wrap, res.counterexample)
+
+
 def test_idiomatic_python_ast_lowering_and_zero_false_negative_fallback() -> None:
     """P0-G6: min/max/abs/ternary/bounded-loop lower directly to Z3; list-comp falls back to 128-vector sandbox."""
     domain = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
@@ -146,23 +173,29 @@ def test_z3spec_splits_disjoint_and_epsilon_bands_certified() -> None:
         res = verify_synthesis(spec, spec.reference_code)
         assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback
 
-    # Certify all 3 H3 epsilon bands on sample specs
+    # Certify all 3 H3 epsilon bands on sample specs (strictly 100% pure natural AST mutations)
     for band in ("coarse", "narrow", "ultra_thin"):
         lo, hi = EPSILON_BANDS[band]
         muts = [m for s in splits["id_test"][:15] if (m := generate_mutant_for_spec(s, band=band, seed=7)) is not None]
         assert len(muts) >= 12, f"Too few certified mutants for band={band}: {len(muts)}/15"
+        band_audit = audit_blind_heuristic_leakage(splits["id_test"], muts)
+        assert band_audit["pure_ast_mutation_rate"] == 1.0, (
+            f"Non-pure synthetic mutant detected in band={band}: {band_audit}"
+        )
         for m in muts:
             assert lo <= m.ci_low <= m.epsilon <= m.ci_high <= hi
+            assert not m.mutation_kind.startswith(("boundary_pert_", "branch1_pert_"))
             spec = next(s for s in splits["id_test"] if s.spec_id == m.spec_id)
             ok_fail, _ = verify_witness(spec, m.mutant_code, m.sample_fail_witness)
             ok_pass, _ = verify_witness(spec, m.mutant_code, m.sample_pass_input)
             assert ok_fail, f"Sample fail witness failed to refute {m.mutant_id}"
             assert not ok_pass, f"Sample pass input unexpectedly refuted {m.mutant_id}"
 
-    # Offline blind heuristic leakage check on narrow band (< 15%)
+    # Offline blind heuristic leakage check on narrow band (< 15%) and 100% pure AST rate
     narrow_muts = [
         m for s in splits["id_test"] if (m := generate_mutant_for_spec(s, band="narrow", seed=11)) is not None
     ]
     audit = audit_blind_heuristic_leakage(splits["id_test"], narrow_muts)
+    assert audit["pure_ast_mutation_rate"] == 1.0, f"Pure AST rate != 1.0: {audit}"
     assert audit["blind_shallow_zero_hit_rate"] < 0.15, f"Shallow leakage too high: {audit}"
     assert audit["blind_const_heuristic_hit_rate"] < 0.15, f"Const heuristic leakage too high: {audit}"

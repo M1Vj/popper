@@ -350,9 +350,12 @@ def verify_pyrefute_witness(
         timeout_sec=1.0,
         unwrap_solution=True,
     )
+    if sb_mut.timed_out or sb_mut.rss_exceeded or sb_mut.ast_rejected:
+        # P1-5 anti-hack: timeout, RSS exhaustion, or AST rejection NEVER count as a valid witness.
+        return False
     if not sb_mut.ok or len(sb_mut.results) != 1:
-        # Mutant crashed on valid input while reference succeeded -> valid falsification witness!
-        return True
+        # Only a genuine runtime exception raised by the mutant on a valid input counts.
+        return bool(sb_mut.error and sb_mut.error.startswith("RuntimeError:"))
     return sb_mut.results[0] != sb_ref.results[0]
 
 

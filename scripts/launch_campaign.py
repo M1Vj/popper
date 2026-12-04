@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -19,7 +20,73 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from popper.analysis.manifest import write_verified_manifest
+
 MANIFEST_DIR = REPO_ROOT / "results" / "manifests"
+
+
+def _session_name_for_run(run_id: str) -> str:
+    """Deterministic collision-free Colab session name across all campaign blocks."""
+    digest = hashlib.sha1(run_id.encode("utf-8")).hexdigest()[:6]
+    return f"pop-{run_id[:10]}-{digest}"
+
+
+def _lookup_cu_spent(
+    lease_broker: str,
+    session_name: str,
+    stdout_text: str = "",
+    *,
+    ledger_path: Path | None = None,
+) -> float | None:
+    """Read last matching CU delta from the lease ledger, with stdout fallback."""
+    if ledger_path is None:
+        env_ledger = os.environ.get("POPPER_CU_LEDGER", "").strip()
+        if env_ledger:
+            ledger_path = Path(env_ledger)
+        else:
+            ledger_path = Path(lease_broker).resolve().parent / "leases" / "cu_ledger.jsonl"
+
+    if ledger_path.is_file():
+        last_match: dict[str, Any] | None = None
+        try:
+            for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("session") == session_name:
+                    last_match = entry
+        except OSError:
+            last_match = None
+        if last_match is not None:
+            if last_match.get("cu_delta") is not None:
+                return max(0.0, round(float(last_match["cu_delta"]), 4))
+            if last_match.get("cu_before") is not None and last_match.get("cu_after") is not None:
+                return max(0.0, round(float(last_match["cu_before"]) - float(last_match["cu_after"]), 4))
+
+    # Fallback: parse cu_delta or cu_before/cu_after from broker stdout
+    if stdout_text:
+        m_delta = re.findall(r'"cu_delta"\s*:\s*([-+]?\d+(?:\.\d+)?)', stdout_text)
+        if m_delta:
+            return max(0.0, round(float(m_delta[-1]), 4))
+        m_before = re.findall(r'"cu_before"\s*:\s*([-+]?\d+(?:\.\d+)?)', stdout_text)
+        m_after = re.findall(r'"cu_after"\s*:\s*([-+]?\d+(?:\.\d+)?)', stdout_text)
+        if m_before and m_after:
+            return max(0.0, round(float(m_before[-1]) - float(m_after[-1]), 4))
+    return None
+
+
+def _backfill_manifest_cu_spent(manifest_path: Path, cu_spent: float) -> str:
+    """Backfill `cu_spent` into a synced manifest and recompute verified `content_sha256`."""
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["cu_spent"] = max(0.0, round(float(cu_spent), 4))
+    return write_verified_manifest(manifest_path, payload)
 
 
 def _git_sha() -> str:
@@ -41,7 +108,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
     base_evals = [
         {
             "run_id": "base_qwen15b",
-            "gpu": "A100",
+            "gpu": "G4",
             "model_id": qwen15,
             "arm": "base_eval",
             "seed": 42,
@@ -82,7 +149,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
             block1.append(
                 {
                     "run_id": f"b1_qwen15b_{arm}_s{seed}",
-                    "gpu": "A100",
+                    "gpu": "G4",
                     "model_id": qwen15,
                     "arm": arm,
                     "seed": seed,
@@ -108,7 +175,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_exec_only_s{s}",
-                "gpu": "A100",
+                "gpu": "G4",
                 "model_id": qwen15,
                 "arm": "exec_only",
                 "seed": s,
@@ -127,7 +194,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_coarse_s{s}",
-                "gpu": "A100",
+                "gpu": "G4",
                 "model_id": qwen15,
                 "arm": "falsify_only",
                 "seed": s,
@@ -146,7 +213,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_ultrathin_s{s}",
-                "gpu": "A100",
+                "gpu": "G4",
                 "model_id": qwen15,
                 "arm": "falsify_only",
                 "seed": s,
@@ -164,7 +231,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         # Real-Python PyRefute-600 Forward vs Popperian-Dual
         {
             "run_id": "b2_qwen15b_pyrefute_forward_s42",
-            "gpu": "A100",
+            "gpu": "G4",
             "model_id": qwen15,
             "arm": "forward_only",
             "env": "pyrefute_600",
@@ -179,7 +246,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         },
         {
             "run_id": "b2_qwen15b_pyrefute_dual_s42",
-            "gpu": "A100",
+            "gpu": "G4",
             "model_id": qwen15,
             "arm": "popperian_dual",
             "env": "pyrefute_600",
@@ -196,7 +263,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_sft_s{s}",
-                "gpu": "A100",
+                "gpu": "G4",
                 "model_id": qwen15,
                 "arm": "falsify_sft",
                 "seed": s,
@@ -213,7 +280,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         # Spurious-Reward Control (2506.10947)
         {
             "run_id": "b2_qwen15b_spurious_s42",
-            "gpu": "A100",
+            "gpu": "G4",
             "model_id": qwen15,
             "arm": "spurious_reward",
             "seed": 42,
@@ -323,6 +390,7 @@ def _run_single_job(job: dict[str, Any], lease_broker: str) -> tuple[str, bool, 
         tf.write(launcher_code)
         launcher_path = tf.name
 
+    session_name = _session_name_for_run(run_id)
     try:
         cmd = [
             lease_broker,
@@ -334,7 +402,7 @@ def _run_single_job(job: dict[str, Any], lease_broker: str) -> tuple[str, bool, 
             "--gpu",
             gpu,
             "--session",
-            f"pop-{run_id[:20]}",
+            session_name,
             "--remote-dir",
             "/content/popper/src",
             "--sync-up",
@@ -346,12 +414,20 @@ def _run_single_job(job: dict[str, Any], lease_broker: str) -> tuple[str, bool, 
             "--timeout",
             "2700",
         ]
-        print(f"[campaign] LAUNCH {run_id} on {gpu}")
+        print(f"[campaign] LAUNCH {run_id} on {gpu} (session={session_name})")
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             tail = (proc.stdout[-800:] + "\n" + proc.stderr[-800:]).strip()
             print(f"[campaign] FAIL {run_id} rc={proc.returncode}:\n{tail}")
             return run_id, False, f"rc={proc.returncode}"
+        if out_manifest.is_file():
+            cu_spent = _lookup_cu_spent(lease_broker, session_name, proc.stdout)
+            if cu_spent is not None:
+                digest = _backfill_manifest_cu_spent(out_manifest, cu_spent)
+                print(
+                    f"[campaign] Backfilled cu_spent={cu_spent:.4f} into {out_manifest.name} "
+                    f"(sha256={digest[:16]})"
+                )
         print(f"[campaign] OK {run_id}")
         return run_id, True, "ok"
     finally:

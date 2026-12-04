@@ -9,6 +9,7 @@ beta_kl: 0.0
 batch_prompts: 16
 group_size: 8
 max_completion_tokens: 384
+eval_steps: [0, 100]
 runs:
   - name: exec_only_joint
     arm: exec_only
@@ -43,5 +44,6 @@ runs:
   - name: spurious_reward_control
     arm: spurious_reward
     steps: 60
+    eval_steps: [0, 60]
     seeds: [42]
 wall_guard_sec: 2400
