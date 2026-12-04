@@ -313,12 +313,28 @@ def main() -> int:
     )
     print(f"[phase0] SmolLM3-3B live tokenizer check: ok={smol_ok}")
 
-    # 2. Generate Z3Spec-1000 splits & certified narrow/coarse/ultra_thin mutants
-    splits = generate_z3spec_splits(seed=20261204, n_train=800, n_id_test=200, n_ood_test=200)
-    mut_narrow_id = generate_mutants_for_split(splits["id_test"], band="narrow", seed=101)
-    mut_coarse_id = generate_mutants_for_split(splits["id_test"], band="coarse", seed=202)
-    mut_ultra_id = generate_mutants_for_split(splits["id_test"], band="ultra_thin", seed=303)
-    mut_narrow_train = generate_mutants_for_split(splits["train_ref"], band="narrow", seed=404)
+    # 2. Load precomputed Z3Spec-1000 bundle (<0.1s!) or generate dynamically
+    from popper.envs.mutants import MutantItem
+    from popper.envs.z3spec import SpecItem
+
+    z3_bundle_path = REPO_ROOT / "src" / "popper" / "data" / "z3spec_1000.json"
+    if z3_bundle_path.is_file():
+        bundle = json.loads(z3_bundle_path.read_text(encoding="utf-8"))
+        splits = {k: [SpecItem.from_dict(x) for x in v] for k, v in bundle["splits"].items()}
+        mut_narrow_id = [MutantItem.from_dict(x) for x in bundle["mutants_id_test"]["narrow"]]
+        mut_coarse_id = [MutantItem.from_dict(x) for x in bundle["mutants_id_test"]["coarse"]]
+        mut_ultra_id = [MutantItem.from_dict(x) for x in bundle["mutants_id_test"]["ultra_thin"]]
+        ref_ids = {s.spec_id for s in splits["train_ref"]}
+        mut_narrow_train = [
+            MutantItem.from_dict(x) for x in bundle["mutants_train_all"]["narrow"] if x["spec_id"] in ref_ids
+        ]
+        print("[phase0] Loaded precomputed Z3Spec-1000 bundle (<0.1s)")
+    else:
+        splits = generate_z3spec_splits(seed=20261204, n_train=800, n_id_test=200, n_ood_test=200)
+        mut_narrow_id = generate_mutants_for_split(splits["id_test"], band="narrow", seed=101)
+        mut_coarse_id = generate_mutants_for_split(splits["id_test"], band="coarse", seed=202)
+        mut_ultra_id = generate_mutants_for_split(splits["id_test"], band="ultra_thin", seed=303)
+        mut_narrow_train = generate_mutants_for_split(splits["train_ref"], band="narrow", seed=404)
     print(
         f"[phase0] Mutants certified: narrow_id={len(mut_narrow_id)}/200, "
         f"coarse_id={len(mut_coarse_id)}/200, ultra_id={len(mut_ultra_id)}/200, "
@@ -326,12 +342,16 @@ def main() -> int:
     )
     heur_audit = audit_blind_heuristic_leakage(splits["id_test"], mut_narrow_id)
 
-    # 3. Load primary Qwen2.5-Coder-1.5B-Instruct (bf16) for live Blind-Spec Leakage & Z3 Fallback audit
+    # 3. Load primary Qwen2.5-Coder-1.5B-Instruct (auto bf16 on Ampere+ / fp16 on T4 sm_75)
     model_id = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    model_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    gen_bs = 50 if vram_gb >= 32.0 else 16
+    print(f"[phase0] Loading {model_id} dtype={model_dtype} gen_bs={gen_bs}", flush=True)
     tok = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=model_dtype,
         device_map="auto",
         attn_implementation="sdpa",
     )
@@ -345,14 +365,14 @@ def main() -> int:
         for m in audit_muts
     ]
     blind_outs, blind_lens, blind_sec = _batch_generate_sdpa(
-        model, tok, blind_prompts, max_new_tokens=384, temperature=0.7, batch_size=50
+        model, tok, blind_prompts, max_new_tokens=384, temperature=0.7, batch_size=gen_bs
     )
     blind_hits = [
         1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
         for m, out in zip(audit_muts, blind_outs)
     ]
     blind_leakage = float(np.mean(blind_hits))
-    print(f"[phase0] LIVE Blind-Spec Leakage (n=100 narrow): {blind_leakage:.4f} (gate < 0.15) in {blind_sec:.1f}s")
+    print(f"[phase0] LIVE Blind-Spec Leakage (n=100 narrow): {blind_leakage:.4f} (gate < 0.15) in {blind_sec:.1f}s", flush=True)
 
     # 3b. Full-Spec Falsification baseline (with S visible)
     full_ref_prompts = [
@@ -360,19 +380,19 @@ def main() -> int:
         for m in audit_muts
     ]
     full_ref_outs, full_ref_lens, ref_sec = _batch_generate_sdpa(
-        model, tok, full_ref_prompts, max_new_tokens=384, temperature=0.7, batch_size=50
+        model, tok, full_ref_prompts, max_new_tokens=384, temperature=0.7, batch_size=gen_bs
     )
     full_ref_hits = [
         1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
         for m, out in zip(audit_muts, full_ref_outs)
     ]
-    print(f"[phase0] Base pi_0 Falsify pass@1 (n=100 narrow): {np.mean(full_ref_hits):.4f} in {ref_sec:.1f}s")
+    print(f"[phase0] Base pi_0 Falsify pass@1 (n=100 narrow): {np.mean(full_ref_hits):.4f} in {ref_sec:.1f}s", flush=True)
 
     # 3c. Synthesis baseline + z3_fallback_rate (< 2% gate) + truncation (< 5% gate)
     syn_specs = splits["id_test"][:100]
     syn_prompts = [format_chat_prompt(tok, build_synthesis_prompt(s), model_id) for s in syn_specs]
     syn_outs, syn_lens, syn_sec = _batch_generate_sdpa(
-        model, tok, syn_prompts, max_new_tokens=384, temperature=0.7, batch_size=50
+        model, tok, syn_prompts, max_new_tokens=384, temperature=0.7, batch_size=gen_bs
     )
     syn_verdicts = []
     syn_fallbacks = []
@@ -387,43 +407,65 @@ def main() -> int:
         f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} (gate < 0.05) in {syn_sec:.1f}s"
     )
 
-    # 4. 5-step Full-FT bf16 + 8-bit AdamW training step speed & peak VRAM measurement
+    # 4. 3-step training smoke (Full-FT on >=32GB bf16 GPU; LoRA fp16 smoke on 16GB T4)
     import bitsandbytes as bnb
     from popper.rl.dr_grpo import compute_dr_grpo_advantages, torch_dr_grpo_step_loss
 
+    if not use_bf16:
+        from peft import LoraConfig, get_peft_model
+
+        model = get_peft_model(
+            model,
+            LoraConfig(
+                r=16,
+                lora_alpha=32,
+                lora_dropout=0.0,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+            ),
+        )
+        # Keep LoRA params in fp32 for stable fp16 T4 backward without GradScaler underflow
+        for p in model.parameters():
+            if p.requires_grad:
+                p.data = p.data.float()
+    else:
+        model.gradient_checkpointing_enable()
+
     model.train()
-    model.gradient_checkpointing_enable()
-    optimizer = bnb.optim.AdamW8bit(model.parameters(), lr=5e-6)
+    optimizer = bnb.optim.AdamW8bit([p for p in model.parameters() if p.requires_grad], lr=5e-6)
     torch.cuda.reset_peak_memory_stats()
     step_times = []
-    for step_i in range(5):
+    n_pilot_steps = 5 if use_bf16 else 2
+    pilot_bp = 16 if use_bf16 else 4
+    pilot_g = 8 if use_bf16 else 4
+    pilot_mb = 16 if use_bf16 else 4
+    for step_i in range(n_pilot_steps):
         ts = time.perf_counter()
-        batch_specs = splits["train_syn"][step_i * 16 : (step_i + 1) * 16]
+        batch_specs = splits["train_syn"][step_i * pilot_bp : (step_i + 1) * pilot_bp]
         prompts_rep = []
         for s in batch_specs:
             p = format_chat_prompt(tok, build_synthesis_prompt(s), model_id)
-            prompts_rep.extend([p] * 8)
+            prompts_rep.extend([p] * pilot_g)
         model.eval()
         comps, _, _ = _batch_generate_sdpa(
-            model, tok, prompts_rep, max_new_tokens=384, temperature=0.8, batch_size=64
+            model, tok, prompts_rep, max_new_tokens=384, temperature=0.8, batch_size=gen_bs
         )
         rewards = []
         for idx_c, comp in enumerate(comps):
-            s = batch_specs[idx_c // 8]
+            s = batch_specs[idx_c // pilot_g]
             rewards.append(1.0 if verify_synthesis(s, comp).passed else 0.0)
         advs = []
-        for g_i in range(16):
-            advs.extend(compute_dr_grpo_advantages(rewards[g_i * 8 : (g_i + 1) * 8]).tolist())
-        # Single mini-batch gradient step verification
+        for g_i in range(pilot_bp):
+            advs.extend(compute_dr_grpo_advantages(rewards[g_i * pilot_g : (g_i + 1) * pilot_g]).tolist())
         model.train()
         optimizer.zero_grad()
-        # Tokenize 16-sample microbatches
         adv_t = torch.tensor(advs, dtype=torch.float32, device=model.device)
-        total_loss = 0.0
-        for mb in range(0, 128, 16):
-            mb_p = prompts_rep[mb : mb + 16]
-            mb_c = comps[mb : mb + 16]
-            mb_adv = adv_t[mb : mb + 16]
+        n_mbs = len(prompts_rep) // pilot_mb
+        for mb in range(0, len(prompts_rep), pilot_mb):
+            mb_p = prompts_rep[mb : mb + pilot_mb]
+            mb_c = comps[mb : mb + pilot_mb]
+            mb_adv = adv_t[mb : mb + pilot_mb]
             if float(mb_adv.abs().max().item()) < 1e-8:
                 continue
             full_texts = [p + c for p, c in zip(mb_p, mb_c)]
@@ -443,23 +485,38 @@ def main() -> int:
                 start = max(0, pl - 1)
                 if seq_len > start:
                     mask[bi, start:seq_len] = 1.0
-            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, 384) / 8.0
+            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, 384) / float(max(n_mbs, 1))
             loss.backward()
-            total_loss += float(loss.item())
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         step_times.append(round(time.perf_counter() - ts, 2))
-        print(f"[phase0] Pilot train step {step_i+1}/5: {step_times[-1]}s mean_r={np.mean(rewards):.3f}")
+        print(f"[phase0] Pilot train step {step_i+1}/{n_pilot_steps}: {step_times[-1]}s mean_r={np.mean(rewards):.3f}", flush=True)
 
     peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2) if torch.cuda.is_available() else 0.0
     del model, optimizer
     gc.collect()
     torch.cuda.empty_cache()
 
-    # 5. Build zero-overlap PyRefute-600 live from HF datasets
+    # 5. Load prebuilt zero-overlap PyRefute-600 (or build live if missing)
+    prebuilt_pr = REPO_ROOT / "src" / "popper" / "data" / "pyrefute_600.json"
     pyrefute_path = REPO_ROOT / "results" / "manifests" / "pyrefute_600.json"
-    pyrefute_stats = _build_pyrefute_600(pyrefute_path)
-    print(f"[phase0] PyRefute-600 built: {pyrefute_stats}")
+    if prebuilt_pr.is_file():
+        from popper.envs.pyrefute import load_pyrefute_dataset
+
+        pr_tasks = load_pyrefute_dataset(prebuilt_pr)
+        pyrefute_stats = {
+            "source": "precomputed_zero_leakage_bundle",
+            "n_total": len(pr_tasks),
+            "n_train": sum(1 for t in pr_tasks if t.split == "train"),
+            "n_test": sum(1 for t in pr_tasks if t.split == "test"),
+            "n_mbpp_disjoint": sum(1 for t in pr_tasks if t.source == "mbpp_disjoint"),
+            "n_leetcode_primitive": sum(1 for t in pr_tasks if t.source == "leetcode"),
+            "n_with_mutants": sum(1 for t in pr_tasks if t.mutant_code is not None),
+        }
+        print(f"[phase0] Loaded precomputed PyRefute-600: {pyrefute_stats}")
+    else:
+        pyrefute_stats = _build_pyrefute_600(pyrefute_path)
+        print(f"[phase0] PyRefute-600 built: {pyrefute_stats}")
 
     try:
         git_sha = subprocess.check_output(

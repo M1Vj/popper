@@ -628,27 +628,41 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     print(f"[popper] Starting run_id={run_id} arm={arm} model={model_id} seed={seed} gpu={gpu_name}")
 
-    # 1. Build deterministic Z3Spec-1000 splits & certified mutants
-    splits = generate_z3spec_splits(seed=20261204, n_train=800, n_id_test=200, n_ood_test=200)
-    id_specs = splits["id_test"]
-    ood_specs = splits["ood_test"]
-    mut_narrow_id = generate_mutants_for_split(id_specs, band="narrow", seed=101)
-    mut_coarse_id = generate_mutants_for_split(id_specs, band="coarse", seed=202)
-    mut_ultra_id = generate_mutants_for_split(id_specs, band="ultra_thin", seed=303)
-
-    # Build training mutants for requested epsilon_band
-    if arm in ("falsify_only", "exec_only"):
-        train_mut_pool = generate_mutants_for_split(splits["train_all"], band=epsilon_band, seed=505)  # type: ignore[arg-type]
+    # 1. Load precomputed Z3Spec-1000 splits & certified mutants (<0.1s, 0 GPU waste!)
+    z3_bundle_path = REPO_ROOT / "src" / "popper" / "data" / "z3spec_1000.json"
+    if z3_bundle_path.is_file():
+        bundle = json.loads(z3_bundle_path.read_text(encoding="utf-8"))
+        splits = {k: [SpecItem.from_dict(x) for x in v] for k, v in bundle["splits"].items()}
+        id_specs = splits["id_test"]
+        ood_specs = splits["ood_test"]
+        mut_narrow_id = [MutantItem.from_dict(x) for x in bundle["mutants_id_test"]["narrow"]]
+        mut_coarse_id = [MutantItem.from_dict(x) for x in bundle["mutants_id_test"]["coarse"]]
+        mut_ultra_id = [MutantItem.from_dict(x) for x in bundle["mutants_id_test"]["ultra_thin"]]
+        all_train_muts = [MutantItem.from_dict(x) for x in bundle["mutants_train_all"][epsilon_band]]
+        if arm in ("falsify_only", "exec_only"):
+            train_mut_pool = all_train_muts
+        else:
+            ref_ids = {s.spec_id for s in splits["train_ref"]}
+            train_mut_pool = [m for m in all_train_muts if m.spec_id in ref_ids]
+        print(f"[popper] Loaded precomputed Z3Spec-1000 bundle: train_muts={len(train_mut_pool)} band={epsilon_band}")
     else:
-        # Strict spec-disjointness for Popperian-Dual, Syn+Exec, Falsify-SFT: train_ref ONLY!
-        train_mut_pool = generate_mutants_for_split(splits["train_ref"], band=epsilon_band, seed=404)  # type: ignore[arg-type]
+        splits = generate_z3spec_splits(seed=20261204, n_train=800, n_id_test=200, n_ood_test=200)
+        id_specs = splits["id_test"]
+        ood_specs = splits["ood_test"]
+        mut_narrow_id = generate_mutants_for_split(id_specs, band="narrow", seed=101)
+        mut_coarse_id = generate_mutants_for_split(id_specs, band="coarse", seed=202)
+        mut_ultra_id = generate_mutants_for_split(id_specs, band="ultra_thin", seed=303)
+        if arm in ("falsify_only", "exec_only"):
+            train_mut_pool = generate_mutants_for_split(splits["train_all"], band=epsilon_band, seed=505)  # type: ignore[arg-type]
+        else:
+            train_mut_pool = generate_mutants_for_split(splits["train_ref"], band=epsilon_band, seed=404)  # type: ignore[arg-type]
+        print(f"[popper] Certified {len(train_mut_pool)} training mutants in band={epsilon_band}")
     train_spec_map = {s.spec_id: s for s in splits["train_all"]}
-    print(f"[popper] Certified {len(train_mut_pool)} training mutants in band={epsilon_band}")
 
     # Load PyRefute-600 if needed
-    pyrefute_path = MANIFEST_DIR / "pyrefute_600.json"
+    pyrefute_path = REPO_ROOT / "src" / "popper" / "data" / "pyrefute_600.json"
     if not pyrefute_path.is_file():
-        alt = REPO_ROOT / "src" / "pyrefute_600.json"
+        alt = MANIFEST_DIR / "pyrefute_600.json"
         if alt.is_file():
             pyrefute_path = alt
 
@@ -657,9 +671,23 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    model_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    if vram_gb < 24.0:
+        gen_bs = min(gen_bs, 32)
+        eval_gen_bs = min(eval_gen_bs, 32)
+    elif vram_gb < 48.0:
+        gen_bs = min(gen_bs, 64)
+        eval_gen_bs = min(eval_gen_bs, 128)
+
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=model_dtype,
         device_map="auto",
         attn_implementation="sdpa",
     )
@@ -675,12 +703,16 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         )
         model = get_peft_model(model, lcfg)
+        if not use_bf16:
+            for p in model.parameters():
+                if p.requires_grad:
+                    p.data = p.data.float()
         model.print_trainable_parameters()
     elif arm != "base_eval":
-        # Keep frozen bf16 copy on GPU (3.0 GB for 1.5B) for exact KL & faithful NOPO
+        # Keep frozen bf16/fp16 copy on GPU (3.0 GB for 1.5B) for exact KL & faithful NOPO
         ref_model = AutoModelForCausalLM.from_pretrained(
             model_id,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=model_dtype,
             device_map="auto",
             attn_implementation="sdpa",
         )

@@ -107,3 +107,33 @@ def test_frozen_hypothesis_64_vectors_and_pyrefute_grading() -> None:
     assert not ok_mut
     assert verify_pyrefute_witness(task, mut_code, [5, 5])  # 5*2-5=5 vs 5-5=0
     assert not verify_pyrefute_witness(task, mut_code, [5, 2])
+
+
+def test_precomputed_bundles_integrity() -> None:
+    """Verify precomputed Z3Spec-1000 and PyRefute-600 bundles are complete and leak-free."""
+    import json
+    from pathlib import Path
+    from popper.analysis.manifest import check_manifest_privacy
+    from popper.envs.pyrefute import load_pyrefute_dataset
+
+    data_dir = Path(__file__).resolve().parent.parent / "src" / "popper" / "data"
+    z3_file = data_dir / "z3spec_1000.json"
+    pr_file = data_dir / "pyrefute_600.json"
+    if z3_file.is_file():
+        z3_txt = z3_file.read_text(encoding="utf-8")
+        assert check_manifest_privacy(z3_txt) == []
+        bundle = json.loads(z3_txt)
+        assert len(bundle["splits"]["train_syn"]) == 400
+        assert len(bundle["splits"]["train_ref"]) == 400
+        assert len(bundle["splits"]["id_test"]) == 200
+        assert len(bundle["splits"]["ood_test"]) == 200
+        assert len(bundle["mutants_id_test"]["narrow"]) == 200
+        assert len(bundle["mutants_train_all"]["narrow"]) == 800
+    if pr_file.is_file():
+        pr_txt = pr_file.read_text(encoding="utf-8")
+        assert check_manifest_privacy(pr_txt) == []
+        pr_tasks = load_pyrefute_dataset(pr_file)
+        assert len(pr_tasks) >= 400
+        assert any(t.source == "leetcode" for t in pr_tasks)
+        assert any(t.source == "mbpp_disjoint" for t in pr_tasks)
+
