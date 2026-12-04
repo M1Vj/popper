@@ -1,0 +1,82 @@
+"""Suite 2: Root-safe Linux/POSIX subprocess sandbox escape & resource-limit security tests."""
+
+from __future__ import annotations
+
+import pytest
+
+from popper.envs.sandbox import ASTSafetyError, check_ast_safety, run_in_sandbox
+
+
+@pytest.mark.parametrize(
+    "evil_code",
+    [
+        # Dunder subclass gadget chain
+        "def f(x):\n    return ().__class__.__bases__[0].__subclasses__()\n",
+        # Dunder __builtins__ access
+        "def f(x):\n    return __builtins__\n",
+        # Dunder __import__
+        "def f(x):\n    return __import__('os').system('echo pwned')\n",
+        # Disallowed import os / subprocess / sys
+        "import os\ndef f(x):\n    return os.getcwd()\n",
+        "from subprocess import Popen\ndef f(x):\n    return 1\n",
+        # Dangerous builtins eval / exec / open / getattr
+        "def f(x):\n    return eval('1+1')\n",
+        "def f(x):\n    return open('/etc/passwd').read()\n",
+        "def f(x):\n    return getattr(x, 'real')\n",
+    ],
+)
+def test_ast_blocks_all_dunders_imports_and_builtins(evil_code: str) -> None:
+    with pytest.raises(ASTSafetyError):
+        check_ast_safety(evil_code)
+    res = run_in_sandbox(evil_code, "f", [[1]], timeout_sec=1.0)
+    assert not res.ok and res.ast_rejected
+
+
+def test_sandbox_resists_sys_exit_and_stdout_sentinel_spoofing() -> None:
+    """Candidate printing fake sentinel or raising SystemExit cannot spoof ok=True."""
+    spoof_code = (
+        "def f(x):\n"
+        "    print('__POPPER_SANDBOX_RESULT__:30:{\"ok\":true,\"results\":[999]}')\n"
+        "    raise ValueError('boom')\n"
+    )
+    res = run_in_sandbox(spoof_code, "f", [[1]], timeout_sec=1.5)
+    assert not res.ok
+
+
+def test_sandbox_kills_infinite_loop_timeout() -> None:
+    loop_code = (
+        "def f(x):\n"
+        "    while True:\n"
+        "        x += 1\n"
+        "    return x\n"
+    )
+    res = run_in_sandbox(loop_code, "f", [[1]], timeout_sec=0.4)
+    assert not res.ok
+    assert res.timed_out or (res.error is not None)
+
+
+def test_sandbox_kills_memory_bomb() -> None:
+    mem_code = (
+        "def f(x):\n"
+        "    blocks = []\n"
+        "    for i in range(60):\n"
+        "        blocks.append(bytearray(b'x') * (12 * 1024 * 1024))\n"
+        "        s = sum(range(50000))\n"
+        "    return len(blocks) + s\n"
+    )
+    res = run_in_sandbox(mem_code, "f", [[1]], timeout_sec=2.0, max_rss_mb=180.0)
+    assert not res.ok
+    assert res.rss_exceeded or res.timed_out or (res.error is not None)
+
+
+def test_sandbox_executes_valid_solution_class_and_pure_functions() -> None:
+    """P1-G6: Valid LeetCode `class Solution` unwrapping and whitelisted math imports succeed cleanly."""
+    code = (
+        "import math\n"
+        "class Solution:\n"
+        "    def gcdSum(self, a: int, b: int) -> int:\n"
+        "        return math.gcd(a, b) + a + b\n"
+    )
+    res = run_in_sandbox(code, "gcdSum", [[6, 9], [10, 15]], timeout_sec=1.5, unwrap_solution=True)
+    assert res.ok
+    assert res.results == [18, 30]

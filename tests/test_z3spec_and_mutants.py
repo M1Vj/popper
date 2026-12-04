@@ -1,0 +1,168 @@
+"""Suite 1: Z3Spec-1000 equivalence soundness, Python floor-div/mod, 128-vector fallback & epsilon bands."""
+
+from __future__ import annotations
+
+import pytest
+
+from popper.envs.mutants import (
+    EPSILON_BANDS,
+    audit_blind_heuristic_leakage,
+    certify_failure_rate,
+    generate_mutant_for_spec,
+)
+from popper.envs.z3spec import (
+    DomainBox,
+    SpecItem,
+    ast_eval_function,
+    generate_z3spec_splits,
+    verify_synthesis,
+    verify_witness,
+)
+
+
+def test_python_negative_floor_div_and_mod_exact_z3_match() -> None:
+    """P0-G6: Python floor division `//` and `%` (including negative divisors) must match Z3 QF_LIA exactly."""
+    domain = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
+    ref = (
+        "def solve(a, b):\n"
+        "    return (a // 3) + (b % 3) + (a // -5) + (b % -5)\n"
+    )
+    spec = SpecItem("neg_fdiv", "test", "modular_arith", "solve", domain, "neg fdiv", ref, 1)
+
+    # Semantically equivalent re-expression
+    cand_eq = (
+        "def solve(a, b):\n"
+        "    q1 = a // 3\n"
+        "    r1 = b % 3\n"
+        "    q2 = a // -5\n"
+        "    r2 = b % -5\n"
+        "    return q1 + q2 + r1 + r2\n"
+    )
+    res_eq = verify_synthesis(spec, cand_eq)
+    assert res_eq.passed, f"Expected UNSAT equivalence, got {res_eq}"
+    assert res_eq.verifier == "z3_unsat"
+    assert not res_eq.used_fallback
+
+    # Subtle negative-number bug (truncation toward zero instead of floor-div)
+    cand_trunc = (
+        "def solve(a, b):\n"
+        "    q1 = int(a // 3) if a >= 0 else -((-a) // 3)\n"
+        "    return q1 + (b % 3) + (a // -5) + (b % -5)\n"
+    )
+    res_bug = verify_synthesis(spec, cand_trunc)
+    assert not res_bug.passed
+    assert res_bug.verifier == "z3_sat"
+    assert res_bug.counterexample is not None
+    # Verify Z3 counterexample genuinely disagrees under Python semantics
+    assert ast_eval_function(ref, res_bug.counterexample) != ast_eval_function(cand_trunc, res_bug.counterexample)
+
+
+def test_qfbv_8bit_exact_equivalence_and_refutation() -> None:
+    """P0-G6: Fixed-width unsigned 8-bit QF_BV matches Python `& 0xFF` semantics identically."""
+    domain = DomainBox(("a", "b"), (0, 0), (255, 255), logic="QF_BV", bv_width=8)
+    ref = (
+        "def solve(a, b):\n"
+        "    return ((a ^ b) + (a & 15)) & 255\n"
+    )
+    spec = SpecItem("bv8_test", "test", "bitvector_8", "solve", domain, "bv8", ref, 1)
+
+    cand_eq = (
+        "def solve(a, b):\n"
+        "    x = a ^ b\n"
+        "    y = a & 0x0F\n"
+        "    return (x + y) & 0xFF\n"
+    )
+    res = verify_synthesis(spec, cand_eq)
+    assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback
+
+    cand_bug = (
+        "def solve(a, b):\n"
+        "    return ((a ^ b) + (a & 14)) & 255\n"
+    )
+    res_bug = verify_synthesis(spec, cand_bug)
+    assert not res_bug.passed and res_bug.verifier == "z3_sat"
+    assert res_bug.counterexample is not None
+    ok, _ = verify_witness(spec, cand_bug, res_bug.counterexample)
+    assert ok
+
+
+def test_idiomatic_python_ast_lowering_and_zero_false_negative_fallback() -> None:
+    """P0-G6: min/max/abs/ternary/bounded-loop lower directly to Z3; list-comp falls back to 128-vector sandbox."""
+    domain = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
+    ref = (
+        "def solve(a, b):\n"
+        "    acc = abs(a - b)\n"
+        "    for i in range(4):\n"
+        "        acc += min(a, b) if i % 2 == 0 else max(a, b)\n"
+        "    return acc\n"
+    )
+    spec = SpecItem("idiom_test", "test", "bounded_loop", "solve", domain, "idiom", ref, 2)
+
+    # 1. Closed-form idiomatic equivalent -> Z3 UNSAT directly (no fallback!)
+    cand_z3 = (
+        "def solve(a, b):\n"
+        "    return abs(a - b) + 2 * min(a, b) + 2 * max(a, b)\n"
+    )
+    res_z3 = verify_synthesis(spec, cand_z3)
+    assert res_z3.passed and res_z3.verifier == "z3_unsat" and not res_z3.used_fallback
+
+    # 2. Valid Python using list comprehension + sum (outside Z3 AST subset) -> MUST pass via 128-vector fallback!
+    cand_non_z3 = (
+        "def solve(a, b):\n"
+        "    terms = [min(a, b) if i % 2 == 0 else max(a, b) for i in range(4)]\n"
+        "    return abs(a - b) + sum(terms)\n"
+    )
+    res_fb = verify_synthesis(spec, cand_non_z3)
+    assert res_fb.passed, f"Valid Python outside Z3 subset must NEVER be falsely scored 0! Got {res_fb}"
+    assert res_fb.used_fallback and res_fb.verifier == "fallback_128"
+
+    # 3. Buggy list-comp candidate -> caught cleanly by 128-vector fallback
+    cand_non_z3_bug = (
+        "def solve(a, b):\n"
+        "    terms = [min(a, b) if i % 2 == 0 else max(a, b) for i in range(3)]\n"
+        "    return abs(a - b) + sum(terms)\n"
+    )
+    res_fb_bug = verify_synthesis(spec, cand_non_z3_bug)
+    assert not res_fb_bug.passed and res_fb_bug.used_fallback
+
+
+def test_z3spec_splits_disjoint_and_epsilon_bands_certified() -> None:
+    """Verify Z3Spec-1000 splits are 100% disjoint and mutants certify inside coarse/narrow/ultra_thin bands."""
+    splits = generate_z3spec_splits(seed=20261204, n_train=40, n_id_test=20, n_ood_test=10)
+    assert len(splits["train_syn"]) == 20
+    assert len(splits["train_ref"]) == 20
+    assert len(splits["id_test"]) == 20
+    assert len(splits["ood_test"]) == 10
+
+    all_codes = [
+        s.reference_code
+        for k in ("train_syn", "train_ref", "id_test", "ood_test")
+        for s in splits[k]
+    ]
+    assert len(set(all_codes)) == len(all_codes), "Duplicate specs detected across splits"
+
+    # Self-equivalence sanity check across all 5 families
+    for spec in splits["id_test"][:10]:
+        res = verify_synthesis(spec, spec.reference_code)
+        assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback
+
+    # Certify all 3 H3 epsilon bands on sample specs
+    for band in ("coarse", "narrow", "ultra_thin"):
+        lo, hi = EPSILON_BANDS[band]
+        muts = [m for s in splits["id_test"][:15] if (m := generate_mutant_for_spec(s, band=band, seed=7)) is not None]
+        assert len(muts) >= 12, f"Too few certified mutants for band={band}: {len(muts)}/15"
+        for m in muts:
+            assert lo <= m.ci_low <= m.epsilon <= m.ci_high <= hi
+            spec = next(s for s in splits["id_test"] if s.spec_id == m.spec_id)
+            ok_fail, _ = verify_witness(spec, m.mutant_code, m.sample_fail_witness)
+            ok_pass, _ = verify_witness(spec, m.mutant_code, m.sample_pass_input)
+            assert ok_fail, f"Sample fail witness failed to refute {m.mutant_id}"
+            assert not ok_pass, f"Sample pass input unexpectedly refuted {m.mutant_id}"
+
+    # Offline blind heuristic leakage check on narrow band (< 15%)
+    narrow_muts = [
+        m for s in splits["id_test"] if (m := generate_mutant_for_spec(s, band="narrow", seed=11)) is not None
+    ]
+    audit = audit_blind_heuristic_leakage(splits["id_test"], narrow_muts)
+    assert audit["blind_shallow_zero_hit_rate"] < 0.15, f"Shallow leakage too high: {audit}"
+    assert audit["blind_const_heuristic_hit_rate"] < 0.15, f"Const heuristic leakage too high: {audit}"

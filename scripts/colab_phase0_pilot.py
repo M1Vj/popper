@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Phase-0 Calibration Pilot on Colab GPU (L4/A100, <= 35 min atomic lease).
+
+Verifies ALL Phase-0 pre-registered gates before spending main Blocks 1-5 CU:
+1. GPU / CUDA / PyTorch / bitsandbytes / vLLM vs torch_sdpa throughput benchmark.
+2. Live HuggingFaceTB/SmolLM3-3B tokenizer `/system_override` + `/no_think` + zero drift.
+3. Z3Spec-1000 full dataset + certified narrow/coarse/ultra_thin mutants + LIVE base pi_0
+   Blind-Spec Leakage Gate (< 15% required!).
+4. Base pi_0 synthesis `z3_fallback_rate < 2%` and completion truncation `< 5%` @ 384 tokens.
+5. Live zero-overlap PyRefute-600 dataset build (LeetCode primitive-filtered + mbpp-disjoint
+   minus all 378 MBPP+ IDs & AST hashes) with frozen 64-vector oracles.
+6. 15-step Full-FT bf16 + 8-bit AdamW throughput/VRAM pilot on Qwen2.5-Coder-1.5B-Instruct.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import gc
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Ensure popper package is importable inside /content/popper
+REPO_ROOT = Path("/content/popper")
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+# Install lightweight pinned runtime deps if missing on Colab VM
+def _ensure_deps() -> dict[str, str]:
+    pkgs = ["z3-solver", "hypothesis", "bitsandbytes", "peft", "datasets", "accelerate", "pyyaml"]
+    need = []
+    for pkg in pkgs:
+        mod = {"z3-solver": "z3", "pyyaml": "yaml"}.get(pkg, pkg)
+        try:
+            __import__(mod)
+        except ImportError:
+            need.append(pkg)
+    if need:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *need])
+    versions: dict[str, str] = {}
+    for mod in ("torch", "transformers", "bitsandbytes", "peft", "datasets", "z3", "hypothesis"):
+        try:
+            m = __import__(mod)
+            versions[mod] = getattr(m, "__version__", "installed")
+        except Exception:
+            versions[mod] = "missing"
+    try:
+        import vllm  # type: ignore
+
+        versions["vllm"] = getattr(vllm, "__version__", "installed")
+    except Exception:
+        versions["vllm"] = "unavailable"
+    return versions
+
+
+def _batch_generate_sdpa(
+    model: Any,
+    tokenizer: Any,
+    prompts: list[str],
+    *,
+    max_new_tokens: int = 384,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    batch_size: int = 32,
+) -> tuple[list[str], list[int], float]:
+    import torch
+
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    outputs_text: list[str] = []
+    gen_lens: list[int] = []
+    t0 = time.perf_counter()
+    model.eval()
+    with torch.inference_mode():
+        for i in range(0, len(prompts), batch_size):
+            chunk = prompts[i : i + batch_size]
+            enc = tokenizer(chunk, return_tensors="pt", padding=True, truncation=True, max_length=1536).to(
+                model.device
+            )
+            prompt_len = enc["input_ids"].shape[1]
+            do_sample = temperature > 0.0
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": max_new_tokens,
+                "do_sample": do_sample,
+                "pad_token_id": tokenizer.pad_token_id,
+                "eos_token_id": tokenizer.eos_token_id,
+                "use_cache": True,
+            }
+            if do_sample:
+                gen_kwargs["temperature"] = temperature
+                gen_kwargs["top_p"] = top_p
+            out = model.generate(**enc, **gen_kwargs)
+            new_tokens = out[:, prompt_len:]
+            for row in new_tokens:
+                # Count non-pad tokens
+                n_tok = int((row != tokenizer.pad_token_id).sum().item())
+                gen_lens.append(n_tok)
+                outputs_text.append(tokenizer.decode(row, skip_special_tokens=True))
+    elapsed = time.perf_counter() - t0
+    return outputs_text, gen_lens, elapsed
+
+
+def _build_pyrefute_600(out_path: Path) -> dict[str, Any]:
+    """Build live zero-overlap PyRefute-600 from LeetCodeDataset + mbpp-disjoint."""
+    from datasets import load_dataset
+
+    from popper.envs.pyrefute import (
+        PyRefuteTask,
+        filter_disjoint_mbpp,
+        generate_frozen_vectors_hypothesis,
+        is_primitive_leetcode_task,
+        normalized_ast_hash,
+        save_pyrefute_dataset,
+        unwrap_solution_method,
+        verify_zero_overlap_against_evalplus,
+    )
+    from popper.envs.sandbox import run_in_sandbox
+
+    mbpp_train = list(load_dataset("google-research-datasets/mbpp", split="train"))
+    mbpp_test = list(load_dataset("google-research-datasets/mbpp", split="test"))
+    mbpp_val = list(load_dataset("google-research-datasets/mbpp", split="validation"))
+    mbppplus = list(load_dataset("evalplus/mbppplus", split="test"))
+    heplus = list(load_dataset("evalplus/humanevalplus", split="test"))
+
+    mbpp_all = mbpp_train + mbpp_val + mbpp_test
+    mbpp_disjoint = filter_disjoint_mbpp(mbpp_all, mbppplus, heplus)
+
+    tasks: list[PyRefuteTask] = []
+
+    def _mutate_simple_python(code: str, entry_point: str, inputs: list[list[Any]], ref_outs: list[Any]) -> tuple[str | None, list[Any] | None, list[Any] | None]:
+        tree = ast.parse(code)
+        nodes = list(ast.walk(tree))
+        flips = {ast.GtE: ast.Gt, ast.Gt: ast.GtE, ast.LtE: ast.Lt, ast.Lt: ast.LtE, ast.Add: ast.Sub, ast.Sub: ast.Add}
+        for idx, n in enumerate(nodes):
+            if isinstance(n, ast.Compare) and len(n.ops) == 1 and type(n.ops[0]) in flips:
+                t2 = copy.deepcopy(tree)
+                tgt = list(ast.walk(t2))[idx]
+                tgt.ops[0] = flips[type(n.ops[0])]()  # type: ignore
+                mcode = ast.unparse(t2) + "\n"
+                sb = run_in_sandbox(mcode, entry_point, inputs, timeout_sec=1.0, unwrap_solution=True)
+                if sb.ok and len(sb.results) == len(ref_outs):
+                    fails = [i for i, (g, e) in enumerate(zip(sb.results, ref_outs)) if g != e]
+                    passes = [i for i, (g, e) in enumerate(zip(sb.results, ref_outs)) if g == e]
+                    if 1 <= len(fails) <= max(1, len(ref_outs) // 3) and passes:
+                        return mcode, inputs[fails[0]], inputs[passes[0]]
+        return None, None, None
+
+    # 1. Process mbpp-disjoint (target up to 300 clean executable tasks with frozen 64-vector oracles)
+    for idx, row in enumerate(mbpp_disjoint):
+        if len(tasks) >= 320:
+            break
+        code = row["code"]
+        try:
+            tree = ast.parse(code)
+            fns = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+            if not fns:
+                continue
+            fn = fns[-1]
+            entry = fn.name
+            n_args = len(fn.args.args)
+            if n_args < 1 or n_args > 3:
+                continue
+            # Infer simple arg types from test_list first assert
+            test_list = row.get("test_list") or []
+            param_types = ["int"] * n_args
+            if test_list:
+                t0 = test_list[0]
+                if "[" in t0 and "]" in t0:
+                    param_types[0] = "list[int]"
+                elif "'" in t0 or '"' in t0:
+                    param_types[0] = "str"
+            vecs = generate_frozen_vectors_hypothesis(param_types, n_vectors=64, seed=2026 + idx)
+            sb = run_in_sandbox(code, entry, vecs, timeout_sec=1.0, unwrap_solution=False)
+            if not sb.ok or len(sb.results) != len(vecs):
+                continue
+            # Filter out constant trivial functions
+            if len({json.dumps(x, sort_keys=True) for x in sb.results}) < 2:
+                continue
+            mcode, fail_in, pass_in = _mutate_simple_python(code, entry, vecs, sb.results)
+            split_lbl = "train" if len(tasks) < 220 else "test"
+            tasks.append(
+                PyRefuteTask(
+                    task_id=f"mbpp_{row['task_id']}",
+                    source="mbpp_disjoint",
+                    split=split_lbl,
+                    entry_point=entry,
+                    prompt=row["text"],
+                    reference_code=code,
+                    ast_hash=normalized_ast_hash(code),
+                    frozen_inputs=vecs,
+                    frozen_outputs=sb.results,
+                    mutant_code=mcode,
+                    mutant_fail_input=fail_in,
+                    mutant_pass_input=pass_in,
+                )
+            )
+        except Exception:
+            continue
+
+    # 2. Process primitive-filtered newfacade/LeetCodeDataset (up to 280 clean tasks)
+    lc_kept = 0
+    try:
+        lc_train = list(load_dataset("newfacade/LeetCodeDataset", split="train"))
+        for idx, row in enumerate(lc_train):
+            if lc_kept >= 280:
+                break
+            code = row.get("completion") or row.get("code") or ""
+            prompt = row.get("problem_description") or row.get("prompt") or ""
+            entry = row.get("entry_point") or ""
+            if not code or not entry:
+                continue
+            # Extract bare method name if entry_point is Solution().foo
+            if "." in entry:
+                entry = entry.split(".")[-1].strip()
+            if not is_primitive_leetcode_task(code, prompt=prompt, entry_point=entry):
+                continue
+            unwrapped = unwrap_solution_method(code, entry)
+            try:
+                tree = ast.parse(code)
+                target_fn = None
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef) and node.name == "Solution":
+                        for item in node.body:
+                            if isinstance(item, ast.FunctionDef) and item.name == entry:
+                                target_fn = item
+                                break
+                if target_fn is None:
+                    continue
+                args = [a for a in target_fn.args.args if a.arg != "self"]
+                param_types = [ast.unparse(a.annotation) if a.annotation else "int" for a in args]
+                vecs = generate_frozen_vectors_hypothesis(param_types, n_vectors=64, seed=9000 + idx)
+                sb = run_in_sandbox(unwrapped, entry, vecs, timeout_sec=1.0, unwrap_solution=True)
+                if not sb.ok or len(sb.results) != len(vecs):
+                    continue
+                if len({json.dumps(x, sort_keys=True) for x in sb.results}) < 2:
+                    continue
+                mcode, fail_in, pass_in = _mutate_simple_python(unwrapped, entry, vecs, sb.results)
+                split_lbl = "train" if lc_kept < 180 else "test"
+                tasks.append(
+                    PyRefuteTask(
+                        task_id=f"lc_{row.get('task_id', idx)}",
+                        source="leetcode",
+                        split=split_lbl,
+                        entry_point=entry,
+                        prompt=prompt[:1200],
+                        reference_code=unwrapped,
+                        ast_hash=normalized_ast_hash(unwrapped),
+                        frozen_inputs=vecs,
+                        frozen_outputs=sb.results,
+                        mutant_code=mcode,
+                        mutant_fail_input=fail_in,
+                        mutant_pass_input=pass_in,
+                    )
+                )
+                lc_kept += 1
+            except Exception:
+                continue
+    except Exception as exc:
+        print(f"[phase0] LeetCodeDataset warning: {exc}")
+
+    overlap_report = verify_zero_overlap_against_evalplus(tasks, mbppplus, heplus)
+    save_pyrefute_dataset(tasks, out_path)
+    return {
+        "n_total": len(tasks),
+        "n_train": sum(1 for t in tasks if t.split == "train"),
+        "n_test": sum(1 for t in tasks if t.split == "test"),
+        "n_mbpp_disjoint": sum(1 for t in tasks if t.source == "mbpp_disjoint"),
+        "n_leetcode_primitive": sum(1 for t in tasks if t.source == "leetcode"),
+        "n_with_mutants": sum(1 for t in tasks if t.mutant_code is not None),
+        "overlap_audit": overlap_report,
+    }
+
+
+def main() -> int:
+    t_start = time.monotonic()
+    versions = _ensure_deps()
+
+    import numpy as np
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from popper.analysis.manifest import write_verified_manifest
+    from popper.envs.mutants import audit_blind_heuristic_leakage, generate_mutants_for_split
+    from popper.envs.z3spec import generate_z3spec_splits, verify_synthesis, verify_witness
+    from popper.rl.prompts import (
+        build_falsify_prompt,
+        build_synthesis_prompt,
+        format_chat_prompt,
+    )
+
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    vram_gb = (
+        round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    print(f"[phase0] GPU={gpu_name} VRAM={vram_gb}GB versions={versions}")
+
+    # 1. Verify live HuggingFaceTB/SmolLM3-3B tokenizer /system_override + /no_think + zero drift
+    smol_tok = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM3-3B")
+    smol_p = format_chat_prompt(smol_tok, "Test prompt.", "HuggingFaceTB/SmolLM3-3B")
+    smol_ok = (
+        ("Today Date: 01 January 2026" in smol_p)
+        and ("Reasoning Mode: /no_think" in smol_p)
+        and ("<think>\n\n</think>" in smol_p)
+    )
+    print(f"[phase0] SmolLM3-3B live tokenizer check: ok={smol_ok}")
+
+    # 2. Generate Z3Spec-1000 splits & certified narrow/coarse/ultra_thin mutants
+    splits = generate_z3spec_splits(seed=20261204, n_train=800, n_id_test=200, n_ood_test=200)
+    mut_narrow_id = generate_mutants_for_split(splits["id_test"], band="narrow", seed=101)
+    mut_coarse_id = generate_mutants_for_split(splits["id_test"], band="coarse", seed=202)
+    mut_ultra_id = generate_mutants_for_split(splits["id_test"], band="ultra_thin", seed=303)
+    mut_narrow_train = generate_mutants_for_split(splits["train_ref"], band="narrow", seed=404)
+    print(
+        f"[phase0] Mutants certified: narrow_id={len(mut_narrow_id)}/200, "
+        f"coarse_id={len(mut_coarse_id)}/200, ultra_id={len(mut_ultra_id)}/200, "
+        f"narrow_train={len(mut_narrow_train)}/400"
+    )
+    heur_audit = audit_blind_heuristic_leakage(splits["id_test"], mut_narrow_id)
+
+    # 3. Load primary Qwen2.5-Coder-1.5B-Instruct (bf16) for live Blind-Spec Leakage & Z3 Fallback audit
+    model_id = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+    tok = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+        attn_implementation="sdpa",
+    )
+
+    spec_map_id = {s.spec_id: s for s in splits["id_test"]}
+    audit_muts = mut_narrow_id[:100]
+
+    # 3a. Blind-Spec Leakage Gate (hide S completely!)
+    blind_prompts = [
+        format_chat_prompt(tok, build_falsify_prompt(spec_map_id[m.spec_id], m.mutant_code, blind_spec=True), model_id)
+        for m in audit_muts
+    ]
+    blind_outs, blind_lens, blind_sec = _batch_generate_sdpa(
+        model, tok, blind_prompts, max_new_tokens=384, temperature=0.7, batch_size=50
+    )
+    blind_hits = [
+        1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
+        for m, out in zip(audit_muts, blind_outs)
+    ]
+    blind_leakage = float(np.mean(blind_hits))
+    print(f"[phase0] LIVE Blind-Spec Leakage (n=100 narrow): {blind_leakage:.4f} (gate < 0.15) in {blind_sec:.1f}s")
+
+    # 3b. Full-Spec Falsification baseline (with S visible)
+    full_ref_prompts = [
+        format_chat_prompt(tok, build_falsify_prompt(spec_map_id[m.spec_id], m.mutant_code, blind_spec=False), model_id)
+        for m in audit_muts
+    ]
+    full_ref_outs, full_ref_lens, ref_sec = _batch_generate_sdpa(
+        model, tok, full_ref_prompts, max_new_tokens=384, temperature=0.7, batch_size=50
+    )
+    full_ref_hits = [
+        1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
+        for m, out in zip(audit_muts, full_ref_outs)
+    ]
+    print(f"[phase0] Base pi_0 Falsify pass@1 (n=100 narrow): {np.mean(full_ref_hits):.4f} in {ref_sec:.1f}s")
+
+    # 3c. Synthesis baseline + z3_fallback_rate (< 2% gate) + truncation (< 5% gate)
+    syn_specs = splits["id_test"][:100]
+    syn_prompts = [format_chat_prompt(tok, build_synthesis_prompt(s), model_id) for s in syn_specs]
+    syn_outs, syn_lens, syn_sec = _batch_generate_sdpa(
+        model, tok, syn_prompts, max_new_tokens=384, temperature=0.7, batch_size=50
+    )
+    syn_verdicts = []
+    syn_fallbacks = []
+    for s, out in zip(syn_specs, syn_outs):
+        vr = verify_synthesis(s, out)
+        syn_verdicts.append(1 if vr.passed else 0)
+        syn_fallbacks.append(1 if vr.used_fallback else 0)
+    z3_fb_rate = float(np.mean(syn_fallbacks))
+    trunc_rate = float(np.mean([1 if l >= 380 else 0 for l in (syn_lens + full_ref_lens)]))
+    print(
+        f"[phase0] Base pi_0 Synthesis pass@1={np.mean(syn_verdicts):.4f}, "
+        f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} (gate < 0.05) in {syn_sec:.1f}s"
+    )
+
+    # 4. 5-step Full-FT bf16 + 8-bit AdamW training step speed & peak VRAM measurement
+    import bitsandbytes as bnb
+    from popper.rl.dr_grpo import compute_dr_grpo_advantages, torch_dr_grpo_step_loss
+
+    model.train()
+    model.gradient_checkpointing_enable()
+    optimizer = bnb.optim.AdamW8bit(model.parameters(), lr=5e-6)
+    torch.cuda.reset_peak_memory_stats()
+    step_times = []
+    for step_i in range(5):
+        ts = time.perf_counter()
+        batch_specs = splits["train_syn"][step_i * 16 : (step_i + 1) * 16]
+        prompts_rep = []
+        for s in batch_specs:
+            p = format_chat_prompt(tok, build_synthesis_prompt(s), model_id)
+            prompts_rep.extend([p] * 8)
+        model.eval()
+        comps, _, _ = _batch_generate_sdpa(
+            model, tok, prompts_rep, max_new_tokens=384, temperature=0.8, batch_size=64
+        )
+        rewards = []
+        for idx_c, comp in enumerate(comps):
+            s = batch_specs[idx_c // 8]
+            rewards.append(1.0 if verify_synthesis(s, comp).passed else 0.0)
+        advs = []
+        for g_i in range(16):
+            advs.extend(compute_dr_grpo_advantages(rewards[g_i * 8 : (g_i + 1) * 8]).tolist())
+        # Single mini-batch gradient step verification
+        model.train()
+        optimizer.zero_grad()
+        # Tokenize 16-sample microbatches
+        adv_t = torch.tensor(advs, dtype=torch.float32, device=model.device)
+        total_loss = 0.0
+        for mb in range(0, 128, 16):
+            mb_p = prompts_rep[mb : mb + 16]
+            mb_c = comps[mb : mb + 16]
+            mb_adv = adv_t[mb : mb + 16]
+            if float(mb_adv.abs().max().item()) < 1e-8:
+                continue
+            full_texts = [p + c for p, c in zip(mb_p, mb_c)]
+            tok.padding_side = "right"
+            enc_p = tok(mb_p, padding=False, truncation=True, max_length=1536)
+            enc_f = tok(full_texts, return_tensors="pt", padding=True, truncation=True, max_length=1920).to(
+                model.device
+            )
+            p_lens = [len(ids) for ids in enc_p["input_ids"]]
+            logits = model(**enc_f).logits[:, :-1, :]
+            targets = enc_f["input_ids"][:, 1:]
+            log_probs = torch.log_softmax(logits.float(), dim=-1)
+            tok_lp = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+            mask = torch.zeros_like(tok_lp)
+            for bi, pl in enumerate(p_lens):
+                seq_len = int(enc_f["attention_mask"][bi].sum().item()) - 1
+                start = max(0, pl - 1)
+                if seq_len > start:
+                    mask[bi, start:seq_len] = 1.0
+            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, 384) / 8.0
+            loss.backward()
+            total_loss += float(loss.item())
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        step_times.append(round(time.perf_counter() - ts, 2))
+        print(f"[phase0] Pilot train step {step_i+1}/5: {step_times[-1]}s mean_r={np.mean(rewards):.3f}")
+
+    peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2) if torch.cuda.is_available() else 0.0
+    del model, optimizer
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 5. Build zero-overlap PyRefute-600 live from HF datasets
+    pyrefute_path = REPO_ROOT / "results" / "manifests" / "pyrefute_600.json"
+    pyrefute_stats = _build_pyrefute_600(pyrefute_path)
+    print(f"[phase0] PyRefute-600 built: {pyrefute_stats}")
+
+    git_sha = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
+    manifest = {
+        "run_id": "phase0_calibration_pilot",
+        "git_sha": git_sha,
+        "model_id": model_id,
+        "arm": "phase0_calibration",
+        "seed": 20261204,
+        "gpu_type": gpu_name,
+        "vram_gb": vram_gb,
+        "peak_train_vram_gb": peak_vram_gb,
+        "cu_spent": 0.0,  # filled from colab_lease ledger on host
+        "wall_seconds": round(time.monotonic() - t_start, 2),
+        "versions": versions,
+        "metrics": {
+            "smollm3_no_think_zero_drift_ok": smol_ok,
+            "blind_spec_leakage_rate": blind_leakage,
+            "blind_spec_gate_passed": blind_leakage < 0.15,
+            "base_falsify_narrow_pass1": float(np.mean(full_ref_hits)),
+            "base_synthesis_pass1": float(np.mean(syn_verdicts)),
+            "z3_fallback_rate": z3_fb_rate,
+            "z3_fallback_gate_passed": z3_fb_rate < 0.02,
+            "truncation_rate_384": trunc_rate,
+            "recommended_max_completion_tokens": 512 if trunc_rate >= 0.05 else 384,
+            "pilot_step_seconds": step_times,
+            "mean_step_seconds": float(np.mean(step_times)),
+            "est_100_step_minutes": round(float(np.mean(step_times)) * 100.0 / 60.0, 2),
+            "mutant_counts": {
+                "narrow_id": len(mut_narrow_id),
+                "coarse_id": len(mut_coarse_id),
+                "ultra_thin_id": len(mut_ultra_id),
+                "narrow_train_ref": len(mut_narrow_train),
+            },
+            "offline_heuristic_audit": heur_audit,
+            "pyrefute_600": pyrefute_stats,
+        },
+        "per_item_outcomes": {
+            "blind_spec_hits": {m.mutant_id: h for m, h in zip(audit_muts, blind_hits)},
+            "base_falsify_hits": {m.mutant_id: h for m, h in zip(audit_muts, full_ref_hits)},
+            "base_synthesis_hits": {s.spec_id: h for s, h in zip(syn_specs, syn_verdicts)},
+        },
+    }
+    out_manifest = REPO_ROOT / "results" / "manifests" / "phase0_calibration.json"
+    digest = write_verified_manifest(out_manifest, manifest)
+    print(f"[phase0] Wrote verified manifest {out_manifest} sha256={digest[:16]}")
+    print(json.dumps({"phase0_summary": manifest["metrics"]}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

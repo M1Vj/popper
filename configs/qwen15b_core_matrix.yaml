@@ -1,0 +1,23 @@
+# Block 1: Primary Qwen2.5-Coder-1.5B-Instruct Full-FT Core 5-Arm Matrix (3 seeds)
+experiment: qwen15b_core_matrix
+model_id: Qwen/Qwen2.5-Coder-1.5B-Instruct
+use_lora: false
+optimizer: adamw_8bit
+dtype: bfloat16
+lr: 5.0e-6
+beta_kl: 0.0
+steps: 100
+batch_prompts: 16
+group_size: 8
+max_completion_tokens: 384
+seeds: [42, 43, 44]
+epsilon_band: narrow
+# P0-G5 mandatory intermediate trajectory checkpoints for NFL envelope comparison
+trajectory_eval_steps: [0, 20, 40, 50, 75, 100]
+arms:
+  - forward_only
+  - falsify_only
+  - popperian_dual
+  - nopo
+  - syn_exec
+wall_guard_sec: 2400

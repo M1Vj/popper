@@ -1,0 +1,18 @@
+# Block 4: Scale Check on Qwen/Qwen3-4B (H100-80GB, /no_think, LoRA r=32)
+experiment: scale_qwen3_4b
+model_id: Qwen/Qwen3-4B
+use_lora: true
+lora_r: 32
+lora_alpha: 64
+dtype: bfloat16
+lr: 2.0e-5
+beta_kl: 0.0
+steps: 100
+batch_prompts: 16
+group_size: 8
+max_completion_tokens: 384
+enable_thinking: false
+arms:
+  - {arm: forward_only, seeds: [42]}
+  - {arm: popperian_dual, seeds: [42]}
+wall_guard_sec: 2400
