@@ -1,0 +1,42 @@
+# Python / virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editor artifacts
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Local run artifacts, checkpoints, caches (committed artifacts live in results/manifests/ and paper/figures/)
+checkpoints/
+runs/
+logs/
+raw/
+.cache/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.log
+.omc/
+.worktrees/
+.playwright-mcp/
+
+# Secrets / env files
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+token*.json
