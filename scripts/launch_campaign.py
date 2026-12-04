@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -108,7 +109,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
     base_evals = [
         {
             "run_id": "base_qwen15b",
-            "gpu": "H100",
+            "gpu": "T4",
             "model_id": qwen15,
             "arm": "base_eval",
             "seed": 42,
@@ -119,7 +120,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         },
         {
             "run_id": "base_smollm3_3b",
-            "gpu": "H100",
+            "gpu": "T4",
             "model_id": smol3,
             "arm": "base_eval",
             "seed": 42,
@@ -149,7 +150,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
             block1.append(
                 {
                     "run_id": f"b1_qwen15b_{arm}_s{seed}",
-                    "gpu": "H100",
+                    "gpu": "L4",
                     "model_id": qwen15,
                     "arm": arm,
                     "seed": seed,
@@ -175,7 +176,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_exec_only_s{s}",
-                "gpu": "H100",
+                "gpu": "L4",
                 "model_id": qwen15,
                 "arm": "exec_only",
                 "seed": s,
@@ -194,7 +195,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_coarse_s{s}",
-                "gpu": "H100",
+                "gpu": "L4",
                 "model_id": qwen15,
                 "arm": "falsify_only",
                 "seed": s,
@@ -213,7 +214,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_ultrathin_s{s}",
-                "gpu": "H100",
+                "gpu": "L4",
                 "model_id": qwen15,
                 "arm": "falsify_only",
                 "seed": s,
@@ -231,7 +232,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         # Real-Python PyRefute-600 Forward vs Popperian-Dual
         {
             "run_id": "b2_qwen15b_pyrefute_forward_s42",
-            "gpu": "H100",
+            "gpu": "L4",
             "model_id": qwen15,
             "arm": "forward_only",
             "env": "pyrefute_600",
@@ -246,7 +247,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         },
         {
             "run_id": "b2_qwen15b_pyrefute_dual_s42",
-            "gpu": "H100",
+            "gpu": "L4",
             "model_id": qwen15,
             "arm": "popperian_dual",
             "env": "pyrefute_600",
@@ -263,7 +264,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_sft_s{s}",
-                "gpu": "H100",
+                "gpu": "L4",
                 "model_id": qwen15,
                 "arm": "falsify_sft",
                 "seed": s,
@@ -280,7 +281,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         # Spurious-Reward Control (2506.10947)
         {
             "run_id": "b2_qwen15b_spurious_s42",
-            "gpu": "H100",
+            "gpu": "L4",
             "model_id": qwen15,
             "arm": "spurious_reward",
             "seed": 42,
@@ -308,7 +309,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
             block3.append(
                 {
                     "run_id": f"b3_smollm3_{arm}_s{s}",
-                    "gpu": "H100",
+                    "gpu": "T4",
                     "model_id": smol3,
                     "arm": arm,
                     "seed": s,
@@ -362,25 +363,38 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
     }
 
 
-def _run_single_job(job: dict[str, Any], lease_broker: str) -> tuple[str, bool, str]:
+def _run_single_job(
+    job: dict[str, Any],
+    lease_broker: str,
+    *,
+    max_retries: int = 8,
+) -> tuple[str, bool, str]:
     run_id = job["run_id"]
     out_manifest = MANIFEST_DIR / f"{run_id}.json"
     if out_manifest.is_file():
-        print(f"[campaign] SKIP {run_id} (manifest already exists)")
+        print(f"[campaign] SKIP {run_id} (manifest already exists)", flush=True)
         return run_id, True, "skipped_existing"
 
-    gpu = job.get("gpu", "A100")
+    gpu = job.get("gpu", "L4")
     job_payload = {k: v for k, v in job.items() if k != "gpu"}
 
-    # Make sure pyrefute_600.json is reachable inside src/ if it exists so sync-up carries it
     pr_src = MANIFEST_DIR / "pyrefute_600.json"
-    pr_dst = REPO_ROOT / "src" / "pyrefute_600.json"
+    pr_dst = REPO_ROOT / "src" / "popper" / "data" / "pyrefute_600.json"
     if pr_src.is_file() and not pr_dst.is_file():
+        pr_dst.parent.mkdir(parents=True, exist_ok=True)
         pr_dst.write_bytes(pr_src.read_bytes())
 
     launcher_code = (
-        "import sys\n"
-        "from pathlib import Path\n"
+        "import os, subprocess, sys\n"
+        "os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')\n"
+        "_need = []\n"
+        "for _pkg, _mod in [('z3-solver','z3'),('hypothesis','hypothesis'),('bitsandbytes','bitsandbytes'),('peft','peft'),('datasets','datasets'),('accelerate','accelerate'),('pyyaml','yaml')]:\n"
+        "    try:\n"
+        "        __import__(_mod)\n"
+        "    except ImportError:\n"
+        "        _need.append(_pkg)\n"
+        "if _need:\n"
+        "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', *_need])\n"
         "sys.path.insert(0, '/content/popper/src')\n"
         "from popper.rl.colab_runner import run_job\n"
         f"CFG = {json.dumps(job_payload)}\n"
@@ -392,44 +406,70 @@ def _run_single_job(job: dict[str, Any], lease_broker: str) -> tuple[str, bool, 
 
     session_name = _session_name_for_run(run_id)
     try:
-        cmd = [
-            lease_broker,
-            "run-script",
-            "--project",
-            "popper",
-            "--script",
-            launcher_path,
-            "--gpu",
-            gpu,
-            "--session",
-            session_name,
-            "--remote-dir",
-            "/content/popper/src",
-            "--sync-up",
-            str(REPO_ROOT / "src"),
-            "--sync-down-remote",
-            "/content/popper/results/manifests",
-            "--sync-down-local",
-            str(MANIFEST_DIR),
-            "--timeout",
-            "2700",
-        ]
-        print(f"[campaign] LAUNCH {run_id} on {gpu} (session={session_name})")
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            tail = (proc.stdout[-800:] + "\n" + proc.stderr[-800:]).strip()
-            print(f"[campaign] FAIL {run_id} rc={proc.returncode}:\n{tail}")
-            return run_id, False, f"rc={proc.returncode}"
-        if out_manifest.is_file():
-            cu_spent = _lookup_cu_spent(lease_broker, session_name, proc.stdout)
-            if cu_spent is not None:
-                digest = _backfill_manifest_cu_spent(out_manifest, cu_spent)
-                print(
-                    f"[campaign] Backfilled cu_spent={cu_spent:.4f} into {out_manifest.name} "
-                    f"(sha256={digest[:16]})"
+        for attempt in range(1, max_retries + 1):
+            if out_manifest.is_file():
+                print(f"[campaign] SKIP {run_id} (manifest already exists)", flush=True)
+                return run_id, True, "skipped_existing"
+            cmd = [
+                lease_broker,
+                "run-script",
+                "--project",
+                "popper",
+                "--script",
+                launcher_path,
+                "--gpu",
+                gpu,
+                "--session",
+                session_name,
+                "--remote-dir",
+                "/content/popper/src",
+                "--sync-up",
+                str(REPO_ROOT / "src"),
+                "--sync-down-remote",
+                "/content/popper/results/manifests",
+                "--sync-down-local",
+                str(MANIFEST_DIR),
+                "--timeout",
+                "2700",
+            ]
+            print(
+                f"[campaign] LAUNCH {run_id} on {gpu} (session={session_name}, attempt={attempt}/{max_retries})",
+                flush=True,
+            )
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode == 0 and out_manifest.is_file():
+                cu_spent = _lookup_cu_spent(lease_broker, session_name, proc.stdout)
+                if cu_spent is not None:
+                    digest = _backfill_manifest_cu_spent(out_manifest, cu_spent)
+                    print(
+                        f"[campaign] Backfilled cu_spent={cu_spent:.4f} into {out_manifest.name} "
+                        f"(sha256={digest[:16]})",
+                        flush=True,
+                    )
+                print(f"[campaign] OK {run_id}", flush=True)
+                return run_id, True, "ok"
+            combined = (proc.stdout[-1000:] + "\n" + proc.stderr[-1000:]).strip()
+            transient = any(
+                tok in combined
+                for tok in (
+                    "TimeoutError",
+                    "HTTP 503",
+                    "HTTP 412",
+                    "ColabAllocationError",
+                    "Connection reset",
+                    "Connection was lost",
+                    "Read timed out",
+                    "ConnectTimeoutError",
                 )
-        print(f"[campaign] OK {run_id}")
-        return run_id, True, "ok"
+            )
+            print(
+                f"[campaign] FAIL {run_id} attempt={attempt}/{max_retries} rc={proc.returncode} transient={transient}:\n{combined[-600:]}",
+                flush=True,
+            )
+            if not transient or attempt >= max_retries:
+                return run_id, False, f"rc={proc.returncode}"
+            time.sleep(5.0)
+        return run_id, False, "exhausted_retries"
     finally:
         try:
             os.unlink(launcher_path)
