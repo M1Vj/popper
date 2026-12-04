@@ -116,7 +116,7 @@ _p0_path.write_text({json.dumps(phase0_src)}, encoding="utf-8")
 
 from popper.rl.colab_runner import run_job
 
-JOBS = {json.dumps(clean_jobs)}
+JOBS = json.loads({json.dumps(json.dumps(clean_jobs))})
 MANIFEST_DIR = Path("/content/popper/results/manifests")
 MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
 

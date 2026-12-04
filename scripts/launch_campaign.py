@@ -385,7 +385,7 @@ def _run_single_job(
         pr_dst.write_bytes(pr_src.read_bytes())
 
     launcher_code = (
-        "import os, subprocess, sys\n"
+        "import json, os, subprocess, sys\n"
         "os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')\n"
         "_need = []\n"
         "for _pkg, _mod in [('z3-solver','z3'),('hypothesis','hypothesis'),('bitsandbytes','bitsandbytes'),('peft','peft'),('datasets','datasets'),('accelerate','accelerate'),('pyyaml','yaml')]:\n"
@@ -397,7 +397,7 @@ def _run_single_job(
         "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', *_need])\n"
         "sys.path.insert(0, '/content/popper/src')\n"
         "from popper.rl.colab_runner import run_job\n"
-        f"CFG = {json.dumps(job_payload)}\n"
+        f"CFG = json.loads({json.dumps(json.dumps(job_payload))})\n"
         "run_job(CFG)\n"
     )
     with tempfile.NamedTemporaryFile("w", suffix=f"_{run_id}.py", delete=False, encoding="utf-8") as tf:
