@@ -97,16 +97,26 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
             "n_seeds": len(vals),
         }
 
-    id_p1 = [r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"]["1"] for r in runs]
-    id_p4 = [r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"]["4"] for r in runs]
-    id_p16 = [r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"]["16"] for r in runs]
-    id_p32 = [r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"]["32"] for r in runs]
-    ood_p1 = [r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"]["1"] for r in runs]
-    ood_p32 = [r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"]["32"] for r in runs]
-    ref_p1 = [r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"]["1"] for r in runs]
-    ref_p16 = [r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"].get("16", 0.0) for r in runs]
-    fb_id = [r["metrics"]["final_z3"]["z3_id_syn"]["z3_fallback_rate"] for r in runs]
+    id_p1 = [float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"]["1"]) for r in runs]
+    id_p4 = [float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("4", 0.0)) for r in runs]
+    id_p16 = [float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("16", 0.0)) for r in runs]
+    id_p32 = [
+        float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("32", r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("16", 0.0)))
+        for r in runs
+    ]
+    ood_p1 = [float(r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"]["1"]) for r in runs]
+    ood_p32 = [
+        float(r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"].get("32", r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"].get("16", 0.0)))
+        for r in runs
+    ]
+    ref_p1 = [float(r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"]["1"]) for r in runs]
+    ref_p16 = [
+        float(r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"].get("16", r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"].get("8", 0.0)))
+        for r in runs
+    ]
+    fb_id = [float(r["metrics"]["final_z3"]["z3_id_syn"]["z3_fallback_rate"]) for r in runs]
     kls = [float(r["metrics"].get("kl_final", 0.0)) for r in runs]
+    any_shrunk = any(bool(r["metrics"].get("final_eval_shrunk", False)) for r in runs)
     exec_accs = [
         float(r["metrics"]["final_z3"]["z3_id_joint_exec_acc"])
         for r in runs
@@ -116,6 +126,7 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
     summary: dict[str, Any] = {
         "n_seeds": len(runs),
         "run_ids": [r["run_id"] for r in runs],
+        "any_final_eval_shrunk": any_shrunk,
         "z3_id_pass1": _mean_sd(id_p1),
         "z3_id_pass4": _mean_sd(id_p4),
         "z3_id_pass16": _mean_sd(id_p16),

@@ -176,8 +176,11 @@ def fig3_epsilon_phase_transition(agg: dict[str, Any]) -> None:
             continue
         diag = q15[arm_k].get("nfl_diagnostic_ood")
         if arm_k == "base":
-            # Pull from forward_only base_pass_at_k if available
-            ref_d = q15.get("forward_only", {}).get("nfl_diagnostic_ood")
+            # Pull from any available arm's nfl_diagnostic_ood base_pass_at_k
+            ref_d = next(
+                (q15[a].get("nfl_diagnostic_ood") for a in ("forward_only", "popperian_dual", "falsify_only", "nopo") if a in q15 and q15[a].get("nfl_diagnostic_ood")),
+                None,
+            )
             if ref_d:
                 ys = [ref_d["base_pass_at_k"][str(k)] * 100.0 for k in ks]
             else:
