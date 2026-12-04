@@ -108,7 +108,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
     base_evals = [
         {
             "run_id": "base_qwen15b",
-            "gpu": "G4",
+            "gpu": "H100",
             "model_id": qwen15,
             "arm": "base_eval",
             "seed": 42,
@@ -149,7 +149,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
             block1.append(
                 {
                     "run_id": f"b1_qwen15b_{arm}_s{seed}",
-                    "gpu": "G4",
+                    "gpu": "H100",
                     "model_id": qwen15,
                     "arm": arm,
                     "seed": seed,
@@ -175,7 +175,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_exec_only_s{s}",
-                "gpu": "G4",
+                "gpu": "H100",
                 "model_id": qwen15,
                 "arm": "exec_only",
                 "seed": s,
@@ -194,7 +194,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_coarse_s{s}",
-                "gpu": "G4",
+                "gpu": "H100",
                 "model_id": qwen15,
                 "arm": "falsify_only",
                 "seed": s,
@@ -213,7 +213,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_ultrathin_s{s}",
-                "gpu": "G4",
+                "gpu": "H100",
                 "model_id": qwen15,
                 "arm": "falsify_only",
                 "seed": s,
@@ -231,7 +231,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         # Real-Python PyRefute-600 Forward vs Popperian-Dual
         {
             "run_id": "b2_qwen15b_pyrefute_forward_s42",
-            "gpu": "G4",
+            "gpu": "H100",
             "model_id": qwen15,
             "arm": "forward_only",
             "env": "pyrefute_600",
@@ -246,7 +246,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         },
         {
             "run_id": "b2_qwen15b_pyrefute_dual_s42",
-            "gpu": "G4",
+            "gpu": "H100",
             "model_id": qwen15,
             "arm": "popperian_dual",
             "env": "pyrefute_600",
@@ -263,7 +263,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         *[
             {
                 "run_id": f"b2_qwen15b_falsify_sft_s{s}",
-                "gpu": "G4",
+                "gpu": "H100",
                 "model_id": qwen15,
                 "arm": "falsify_sft",
                 "seed": s,
@@ -280,7 +280,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         # Spurious-Reward Control (2506.10947)
         {
             "run_id": "b2_qwen15b_spurious_s42",
-            "gpu": "G4",
+            "gpu": "H100",
             "model_id": qwen15,
             "arm": "spurious_reward",
             "seed": 42,
@@ -442,7 +442,7 @@ def main() -> int:
     parser.add_argument("--blocks", nargs="+", default=["base"], choices=["base", "block1", "block2", "block3", "block4"])
     parser.add_argument("--only", nargs="*", default=None, help="Optional run_id filter substrings.")
     parser.add_argument("--max-workers", type=int, default=2, help="Parallel Colab leases (<=3).")
-    parser.add_argument("--max-completion-tokens", type=int, default=384)
+    parser.add_argument("--max-completion-tokens", type=int, default=512)
     parser.add_argument(
         "--lease-broker",
         default=os.environ.get("POPPER_COLAB_LEASE_BROKER", ""),

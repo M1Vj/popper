@@ -199,3 +199,114 @@ def test_z3spec_splits_disjoint_and_epsilon_bands_certified() -> None:
     assert audit["pure_ast_mutation_rate"] == 1.0, f"Pure AST rate != 1.0: {audit}"
     assert audit["blind_shallow_zero_hit_rate"] < 0.15, f"Shallow leakage too high: {audit}"
     assert audit["blind_const_heuristic_hit_rate"] < 0.15, f"Const heuristic leakage too high: {audit}"
+
+
+def test_declarative_specs_zero_code_transliteration_and_fast_z3_self_equiv() -> None:
+    """Calibrated Z3Spec-1000 specs must use unambiguous prose (no Python code transliteration) and < 20ms Z3."""
+    import re
+
+    splits = generate_z3spec_splits(seed=20261204, n_train=40, n_id_test=20, n_ood_test=20)
+    forbidden_patterns = (
+        r"//",
+        r"%",
+        r"&",
+        r"\|",
+        r"\^",
+        r"<<",
+        r">>",
+        r"==",
+        r"!=",
+        r">=",
+        r"<=",
+        r"\belif\b",
+        r"\bdef\b",
+        r"\babs\(",
+        r"\bmin\(",
+        r"\bmax\(",
+        r"\brange\(",
+        r"\+ -",
+    )
+    for split_name in ("train_syn", "train_ref", "id_test", "ood_test"):
+        for spec in splits[split_name]:
+            body = spec.description.replace(spec.domain.describe(), "")
+            for pat in forbidden_patterns:
+                assert not re.search(pat, body), (
+                    f"Code transliteration pattern {pat!r} leaked into {spec.spec_id} ({spec.family}):\n{spec.description}"
+                )
+            res = verify_synthesis(spec, spec.reference_code)
+            assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback, (
+                f"Self-equivalence failed for {spec.spec_id}: {res}"
+            )
+            assert res.elapsed_ms < 25.0, f"Z3 self-equivalence too slow for {spec.spec_id}: {res.elapsed_ms:.2f}ms"
+
+
+def test_algorithmic_semantic_rewrites_prove_z3_unsat_without_fallback() -> None:
+    """Semantically distinct idiomatic implementations of all 5 algorithmic families verify via z3_unsat."""
+    dom_lia = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
+    dom_bv = DomainBox(("a", "b"), (0, 0), (255, 255), logic="QF_BV", bv_width=8)
+
+    rewrite_cases = [
+        (
+            "ceil_trunc_rewrite",
+            dom_lia,
+            "def solve(a, b):\n    cq = (a + b + 4) // 5\n    tq = b // 3 if b >= 0 else -((-b) // 3)\n    return cq + tq\n",
+            "def solve(a, b):\n    cq = -(-(a + b) // 5)\n    tq = b // 3 if b >= 0 else (b + 2) // 3\n    return tq + cq\n",
+        ),
+        (
+            "nearest_mult_rewrite",
+            dom_lia,
+            "def solve(a, b):\n    return ((a + b + 3) // 6) * 6\n",
+            "def solve(a, b):\n    x = a + b\n    r = x % 6\n    return x + (6 - r) if r >= 3 else x - r\n",
+        ),
+        (
+            "bv8_rol_sat_complement_rewrite",
+            dom_bv,
+            "def solve(a, b):\n    r = ((a << 3) | (a >> 5)) & 255\n    return (min(255, r + b) ^ (255 - a)) & 255\n",
+            "def solve(a, b):\n    r = ((a << 3) & 0xFF) | (a >> 5)\n    s = 255 if r + b > 255 else r + b\n    return (s ^ ((~a) & 0xFF)) % 256\n",
+        ),
+        (
+            "interval_overlap_rewrite",
+            dom_lia,
+            "def solve(a, b):\n    lo = min(a, b)\n    hi = max(a, b)\n    return max(0, min(hi, 30) - max(lo, -20))\n",
+            "def solve(a, b):\n    lo, hi = (a, b) if a <= b else (b, a)\n    left = lo if lo > -20 else -20\n    right = hi if hi < 30 else 30\n    return right - left if right > left else 0\n",
+        ),
+        (
+            "reflected_loop_rewrite",
+            dom_lia,
+            (
+                "def solve(a, b):\n"
+                "    s = max(-30, min(30, a))\n"
+                "    for t in range(1, 5):\n"
+                "        if s >= b + 5:\n"
+                "            s = s - 3\n"
+                "            if t % 2 == 1:\n"
+                "                s = s - t\n"
+                "        else:\n"
+                "            s = s + 2\n"
+                "            if t % 2 == 0:\n"
+                "                s = s + t\n"
+                "        if s > 30:\n"
+                "            s = 60 - s\n"
+                "    return s\n"
+            ),
+            (
+                "def solve(a, b):\n"
+                "    s = -30 if a < -30 else (30 if a > 30 else a)\n"
+                "    for i in range(4):\n"
+                "        step = i + 1\n"
+                "        if s >= b + 5:\n"
+                "            s -= 3 + (step if step % 2 != 0 else 0)\n"
+                "        else:\n"
+                "            s += 2 + (step if step % 2 == 0 else 0)\n"
+                "        if s > 30:\n"
+                "            s = 30 - (s - 30)\n"
+                "    return s\n"
+            ),
+        ),
+    ]
+    for name, dom, ref, cand in rewrite_cases:
+        spec = SpecItem(name, "test", "test", "solve", dom, name, ref, 2)
+        res = verify_synthesis(spec, cand)
+        assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback, (
+            f"Idiomatic rewrite failed Z3 equivalence for {name}: {res}"
+        )

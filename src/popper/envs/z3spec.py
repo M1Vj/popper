@@ -481,24 +481,24 @@ class _Z3Lowerer:
     ) -> tuple[z3.ArithRef, z3.ArithRef]:
         """Exact Python floor-division (a // c) and modulo (a % c) in QF_LIA.
 
-        In Python:
-          a == q * c + r
-          if c > 0: 0 <= r < c
-          if c < 0: c < r <= 0
-        This matches Python semantics identically for ALL positive and negative `a` and `c`!
+        In SMT-LIB2 / Z3 Int arithmetic, for any integer `a` and positive constant `k > 0`:
+          a == k * (a / k) + (a % k),  0 <= (a % k) < k
+        which matches Python's `//` and `%` identically for all signed `a` when `c > 0`.
+        For negative divisor `c = -k < 0`:
+          a // (-k) == (-a) // k,  a % (-k) == -((-a) % k)
+        so `a == c * q + r` with `c < r <= 0`, matching Python identically without
+        introducing fresh auxiliary variables that slow down Z3 LIA solving.
         """
         if c == 0:
             raise UnsupportedASTError("Division by zero")
-        q = self._fresh_int("fdiv_q")
-        r = self._fresh_int("fdiv_r")
-        self.extra_constraints.append(a == q * c + r)
+        if c == 1:
+            return a, z3.IntVal(0)
+        if c == -1:
+            return -a, z3.IntVal(0)
         if c > 0:
-            self.extra_constraints.append(r >= 0)
-            self.extra_constraints.append(r < c)
-        else:
-            self.extra_constraints.append(r <= 0)
-            self.extra_constraints.append(r > c)
-        return q, r
+            return a / c, a % c
+        k = -c
+        return (-a) / k, -((-a) % k)
 
     def _lower_expr(self, node: ast.AST, env: dict[str, Any]) -> Any:
         if isinstance(node, ast.Constant):
@@ -552,7 +552,12 @@ class _Z3Lowerer:
                     return z3.UDiv(lval, rval)
                 if not z3.is_int_value(rval):
                     raise UnsupportedASTError("Non-constant divisor unsupported in QF_LIA")
-                q, _ = self._python_floordiv_mod_lia(lval, rval.as_long())
+                c_div = rval.as_long()
+                if c_div == 0:
+                    raise UnsupportedASTError("Division by zero")
+                if z3.is_int_value(lval):
+                    return z3.IntVal(lval.as_long() // c_div)
+                q, _ = self._python_floordiv_mod_lia(lval, c_div)
                 return q
             if isinstance(node.op, ast.Mod):
                 if self.logic == "QF_BV":
@@ -561,7 +566,12 @@ class _Z3Lowerer:
                     return z3.URem(lval, rval)
                 if not z3.is_int_value(rval):
                     raise UnsupportedASTError("Non-constant modulo unsupported in QF_LIA")
-                _, r = self._python_floordiv_mod_lia(lval, rval.as_long())
+                c_mod = rval.as_long()
+                if c_mod == 0:
+                    raise UnsupportedASTError("Modulo by zero")
+                if z3.is_int_value(lval):
+                    return z3.IntVal(lval.as_long() % c_mod)
+                _, r = self._python_floordiv_mod_lia(lval, c_mod)
                 return r
             if self.logic == "QF_BV":
                 if isinstance(node.op, ast.BitAnd):
@@ -628,9 +638,14 @@ class _Z3Lowerer:
 
         if isinstance(node, ast.IfExp):
             cond = self._as_bool(self._lower_expr(node.test, env))
-            b_true = self._as_val(self._lower_expr(node.body, env))
-            b_false = self._as_val(self._lower_expr(node.orelse, env))
-            return z3.If(cond, b_true, b_false)
+            b_true = self._lower_expr(node.body, env)
+            b_false = self._lower_expr(node.orelse, env)
+            if isinstance(b_true, tuple) and isinstance(b_false, tuple) and len(b_true) == len(b_false):
+                return tuple(
+                    z3.If(cond, self._as_val(t), self._as_val(f))
+                    for t, f in zip(b_true, b_false)
+                )
+            return z3.If(cond, self._as_val(b_true), self._as_val(b_false))
 
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
@@ -989,265 +1004,709 @@ def _nonzero_int(rng: np.random.Generator, lo: int, hi: int) -> int:
     return val if val != 0 else 1
 
 
+def _signed_away(rng: np.random.Generator, lo: int, hi: int, min_abs: int) -> int:
+    """Pick an integer in [lo, hi) with |val| >= min_abs."""
+    for _ in range(64):
+        val = int(rng.integers(lo, hi))
+        if abs(val) >= min_abs:
+            return val
+    return min_abs if hi > min_abs else -min_abs
+
+
+def _code_add(val: int) -> str:
+    return f"+ {val}" if val >= 0 else f"- {-val}"
+
+
+def _prose_adjust(val: int) -> str:
+    return f"add {val}" if val >= 0 else f"subtract {-val}"
+
+
+def _prose_linear(terms: Sequence[tuple[int, str]]) -> str:
+    parts: list[str] = []
+    for idx, (c, name) in enumerate(terms):
+        if idx == 0:
+            if c == 1:
+                parts.append(name)
+            elif c == -1:
+                parts.append(f"negative {name}")
+            elif c > 0:
+                parts.append(f"{c} times {name}")
+            else:
+                parts.append(f"negative {-c} times {name}")
+        else:
+            if c == 1:
+                parts.append(f"plus {name}")
+            elif c == -1:
+                parts.append(f"minus {name}")
+            elif c > 0:
+                parts.append(f"plus {c} times {name}")
+            else:
+                parts.append(f"minus {-c} times {name}")
+    return " ".join(parts)
+
+
+def _code_linear(terms: Sequence[tuple[int, str]]) -> str:
+    parts: list[str] = []
+    for idx, (c, name) in enumerate(terms):
+        if idx == 0:
+            if c == 1:
+                parts.append(name)
+            elif c == -1:
+                parts.append(f"-{name}")
+            else:
+                parts.append(f"{c} * {name}")
+        else:
+            if c == 1:
+                parts.append(f"+ {name}")
+            elif c == -1:
+                parts.append(f"- {name}")
+            elif c > 0:
+                parts.append(f"+ {c} * {name}")
+            else:
+                parts.append(f"- {-c} * {name}")
+    return " ".join(parts)
+
+
+def _prose_offset(name: str, val: int) -> str:
+    return f"{name} plus {val}" if val >= 0 else f"{name} minus {-val}"
+
+
+def _prose_scale(coef: int, expr: str) -> str:
+    if coef == 1:
+        return expr
+    if coef == -1:
+        return f"negative {expr}"
+    if coef > 0:
+        return f"{coef} times {expr}"
+    return f"negative {-coef} times {expr}"
+
+
 def _gen_piecewise_lia(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
+    """Progressive tariff / asymmetric penalty & tie-break contract (QF_LIA)."""
+    rate_choices = [(1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4), (2, 1, 3), (3, 2, 4)]
+    r1, r2, r3 = rate_choices[int(rng.integers(0, len(rate_choices)))]
+    s_mid = int(rng.integers(4, 15))
+    s_hi = s_mid + int(rng.integers(5, 16))
+    base_fee = int(rng.integers(4, 25))
+
     if ood:
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
-        t1 = _nonzero_int(rng, -8, 9)
-        t2 = _nonzero_int(rng, -6, 7)
-        t3 = _nonzero_int(rng, -10, 11)
-        c1, c2 = int(rng.choice([-3, -2, -1, 1, 2, 3])), int(rng.choice([-2, -1, 1, 2]))
-        bias1, bias2, bias3 = int(rng.integers(-5, 6)), int(rng.integers(-5, 6)), int(rng.integers(-5, 6))
+        w_opts = [(1, 1, -1), (2, -1, 1), (1, -2, 1), (1, 2, -1), (2, 1, -2)]
+        w1, w2, w3 = w_opts[int(rng.integers(0, len(w_opts)))]
+        t1 = int(rng.integers(4, 14))
+        t2 = t1 + int(rng.integers(8, 18))
+        cap_lo = int(rng.integers(-64, -28))
+        cap_hi = int(rng.integers(48, 110))
+        pa = _signed_away(rng, -6, 9, 2)
+        pb = _signed_away(rng, -5, 8, 2)
+        pc = _signed_away(rng, -9, 7, 2)
+        adj1 = _signed_away(rng, -12, 13, 3)
+        adj2 = _signed_away(rng, -12, 13, 3)
+
+        u_code = _code_linear([(w1, "a"), (w2, "b"), (w3, "c")])
+        u_prose = _prose_linear([(w1, "a"), (w2, "b"), (w3, "c")])
         code = (
             "def solve(a, b, c):\n"
-            f"    if a + b >= {t1}:\n"
-            f"        if b - c > {t2}:\n"
-            f"            return {c1} * a - b + {bias1}\n"
-            f"        return a + {c2} * c + {bias2}\n"
-            f"    elif a - c <= {t3}:\n"
-            f"        return abs(a - b) + c + {bias3}\n"
-            f"    return max(a, b) - min(b, c) + {bias1}\n"
+            f"    u = {u_code}\n"
+            f"    t1_base = {r1} * {t1}\n"
+            f"    if u <= {t1}:\n"
+            f"        bill = {r1} * u + {base_fee}\n"
+            f"    elif u <= {t2}:\n"
+            f"        bill = t1_base + {r2} * (u - {t1}) + {base_fee + s_mid}\n"
+            "    else:\n"
+            f"        bill = t1_base + {r2} * ({t2} - {t1}) + {r3} * (u - {t2}) + {base_fee + s_hi}\n"
+            f"    bill = max({cap_lo}, min({cap_hi}, bill))\n"
+            f"    if a + b >= {pa} and b - c > {pb}:\n"
+            f"        return bill + abs(a - c) {_code_add(adj1)}\n"
+            f"    elif a - c <= {pc} and c < 0:\n"
+            f"        return bill {_code_add(adj2)}\n"
+            "    return bill\n"
         )
         desc = (
-            f"Implement `solve(a, b, c)` for {domain.describe()}:\n"
-            f"- If `a + b >= {t1}`:\n"
-            f"  - If `b - c > {t2}`, return `{c1} * a - b + {bias1}`.\n"
-            f"  - Otherwise return `a + {c2} * c + {bias2}`.\n"
-            f"- Else if `a - c <= {t3}`, return `abs(a - b) + c + {bias3}`.\n"
-            f"- Otherwise return `max(a, b) - min(b, c) + {bias1}`."
+            f"Compute the final tariff score for {domain.describe()}:\n"
+            f"1. Define the signed usage score u as {u_prose}.\n"
+            f"2. Compute a progressive three-bracket bill starting from a base fee of {base_fee}:\n"
+            f"   - If u is at most {t1}, charge {r1} per unit of u plus the base fee.\n"
+            f"   - If u is strictly greater than {t1} and at most {t2}, charge {r1} per unit up to {t1}, "
+            f"{r2} per unit for the excess of u above {t1}, plus the base fee and a tier-2 activation fee of {s_mid}.\n"
+            f"   - If u is strictly greater than {t2}, charge {r1} per unit up to {t1}, "
+            f"{r2} per unit across the middle span from {t1} to {t2}, {r3} per unit for the excess above {t2}, "
+            f"plus the base fee and a tier-3 activation fee of {s_hi}.\n"
+            f"3. Clamp this bracket bill to the closed range from {cap_lo} to {cap_hi}.\n"
+            f"4. Finally, apply at most one adjustment to the clamped bill:\n"
+            f"   - If the sum of a and b is at least {pa} and b minus c strictly exceeds {pb}, "
+            f"add the absolute difference between a and c and {_prose_adjust(adj1)}.\n"
+            f"   - Otherwise, if a minus c is at most {pc} and c is strictly negative, {_prose_adjust(adj2)}.\n"
+            f"   - Otherwise, return the clamped bill unchanged."
         )
         depth = 3
     else:
         domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
-        t1 = _nonzero_int(rng, -48, 49)
-        t2 = int(rng.integers(-64, -12))
-        t3 = _nonzero_int(rng, -40, 41)
-        c1 = int(rng.choice([-3, -2, 2, 3]))
-        c2 = int(rng.choice([-2, -1, 1, 2]))
-        bias1, bias2, bias3 = int(rng.integers(-9, 10)), int(rng.integers(-9, 10)), int(rng.integers(-9, 10))
+        w_opts = [(1, 1), (1, -1), (2, -1), (1, 2)]
+        w1, w2 = w_opts[int(rng.integers(0, len(w_opts)))]
+        t1 = int(rng.integers(12, 48))
+        t2 = t1 + int(rng.integers(30, 68))
+        cap_lo = int(rng.integers(-160, -72))
+        cap_hi = int(rng.integers(96, 220))
+        pa = int(rng.integers(18, 76))
+        pb = int(rng.integers(-72, -16))
+        adj1 = _signed_away(rng, -18, 19, 5)
+        adj2 = _signed_away(rng, -16, 17, 4)
+        pc = int(rng.integers(24, 84))
+
+        u_code = _code_linear([(w1, "a"), (w2, "b")])
+        u_prose = _prose_linear([(w1, "a"), (w2, "b")])
         code = (
             "def solve(a, b):\n"
-            f"    if a + b >= {t1} and a - b <= {t2}:\n"
-            f"        return {c1} * a - b + {bias1}\n"
-            f"    elif a - b < {t3}:\n"
-            f"        return a + {c2} * b + {bias2}\n"
-            f"    return abs(a) + min(a, b) + {bias3}\n"
+            f"    u = {u_code}\n"
+            f"    t1_base = {r1} * {t1}\n"
+            f"    if u <= {t1}:\n"
+            f"        bill = {r1} * u + {base_fee}\n"
+            f"    elif u <= {t2}:\n"
+            f"        bill = t1_base + {r2} * (u - {t1}) + {base_fee + s_mid}\n"
+            "    else:\n"
+            f"        bill = t1_base + {r2} * ({t2} - {t1}) + {r3} * (u - {t2}) + {base_fee + s_hi}\n"
+            f"    bill = max({cap_lo}, min({cap_hi}, bill))\n"
+            f"    if a >= {pa} and b <= {pb}:\n"
+            f"        return bill {_code_add(adj1)}\n"
+            f"    elif b - a > {pc}:\n"
+            f"        return bill + abs(a) {_code_add(adj2)}\n"
+            "    return bill\n"
         )
         desc = (
-            f"Implement `solve(a, b)` for {domain.describe()}:\n"
-            f"- If `a + b >= {t1}` and `a - b <= {t2}`, return `{c1} * a - b + {bias1}`.\n"
-            f"- Else if `a - b < {t3}`, return `a + {c2} * b + {bias2}`.\n"
-            f"- Otherwise return `abs(a) + min(a, b) + {bias3}`."
+            f"Compute the final tariff score for {domain.describe()}:\n"
+            f"1. Define the signed usage score u as {u_prose}.\n"
+            f"2. Compute a progressive three-bracket bill starting from a base fee of {base_fee}:\n"
+            f"   - If u is at most {t1}, charge {r1} per unit of u plus the base fee.\n"
+            f"   - If u is strictly greater than {t1} and at most {t2}, charge {r1} per unit up to {t1}, "
+            f"{r2} per unit for the excess of u above {t1}, plus the base fee and a tier-2 activation fee of {s_mid}.\n"
+            f"   - If u is strictly greater than {t2}, charge {r1} per unit up to {t1}, "
+            f"{r2} per unit across the middle span from {t1} to {t2}, {r3} per unit for the excess above {t2}, "
+            f"plus the base fee and a tier-3 activation fee of {s_hi}.\n"
+            f"3. Clamp this bracket bill to the closed range from {cap_lo} to {cap_hi}.\n"
+            f"4. Finally, apply at most one adjustment to the clamped bill:\n"
+            f"   - If a is at least {pa} and b is at most {pb}, {_prose_adjust(adj1)}.\n"
+            f"   - Otherwise, if b minus a strictly exceeds {pc}, add the absolute value of a and {_prose_adjust(adj2)}.\n"
+            f"   - Otherwise, return the clamped bill unchanged."
         )
         depth = 2
     return SpecItem(spec_id, split, "piecewise_lia", "solve", domain, desc, code, depth)
 
 
 def _gen_modular_arith(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
-    m1 = int(rng.choice([3, 4, 5, 6, 7]))
+    """Ceiling division, nearest-multiple rounding & signed residue dispatch (QF_LIA)."""
     m2 = int(rng.choice([3, 4, 5]))
-    rem_t = int(rng.integers(0, m1))
     rem2 = int(rng.integers(0, m2))
-    bias1, bias2, bias3 = int(rng.integers(-8, 9)), int(rng.integers(-8, 9)), int(rng.integers(-8, 9))
+    bias1 = _signed_away(rng, -9, 10, 2)
+    bias2 = _signed_away(rng, -9, 10, 2)
+    bias3 = _signed_away(rng, -9, 10, 2)
+
     if ood:
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
-        thresh = _nonzero_int(rng, -6, 7)
+        m1 = int(rng.choice([4, 6, 8]))
+        half = m1 // 2
+        rem_t = int(rng.integers(0, m1))
+        thresh1 = _signed_away(rng, -10, 11, 3)
+        thresh2 = _signed_away(rng, -10, 11, 3)
         code = (
             "def solve(a, b, c):\n"
-            f"    q = (a - b) // {m1}\n"
-            f"    r = (a + c) % {m1}\n"
-            f"    if r == {rem_t} and b >= {thresh}:\n"
-            f"        return 2 * q + c + {bias1}\n"
-            f"    elif (b - c) % {m2} == 0:\n"
-            f"        return q - (c // {m2}) + {bias2}\n"
-            f"    return q + r - b + {bias1}\n"
+            f"    rounded = ((a - b + {half}) // {m1}) * {m1}\n"
+            f"    cq = (b + c + {m2 - 1}) // {m2}\n"
+            f"    tq = c // {m2} if c >= 0 else -((-c) // {m2})\n"
+            f"    if (a + c) % {m1} == {rem_t} and b >= {thresh1}:\n"
+            f"        return rounded + cq {_code_add(bias1)}\n"
+            f"    elif (b - c) % {m2} == {rem2} and a < {thresh2}:\n"
+            f"        return rounded - 2 * tq {_code_add(bias2)}\n"
+            f"    return rounded + cq - tq {_code_add(bias3)}\n"
         )
         desc = (
-            f"Implement `solve(a, b, c)` for {domain.describe()} using Python floor-division `//` and modulo `%`:\n"
-            f"Let `q = (a - b) // {m1}` and `r = (a + c) % {m1}`.\n"
-            f"- If `r == {rem_t}` and `b >= {thresh}`, return `2 * q + c + {bias1}`.\n"
-            f"- Else if `(b - c) % {m2} == 0`, return `q - (c // {m2}) + {bias2}`.\n"
-            f"- Otherwise return `q + r - b + {bias1}`."
+            f"Compute the rounded-residue dispatch value for {domain.describe()} using exact integer arithmetic "
+            f"(no floating-point division or imports):\n"
+            f"1. Let rounded be the multiple of {m1} closest to a minus b, breaking exact halfway ties toward positive infinity.\n"
+            f"2. Let cq be the ceiling quotient of b plus c divided by {m2} (the smallest integer greater than or equal to the exact quotient).\n"
+            f"3. Let tq be the quotient of c divided by {m2} truncated toward zero (dropping any fractional part toward zero for both positive and negative values).\n"
+            f"4. Return the first matching rule:\n"
+            f"   - If the non-negative remainder of a plus c modulo {m1} equals {rem_t} and b is at least {thresh1}, "
+            f"return rounded plus cq, then {_prose_adjust(bias1)}.\n"
+            f"   - Otherwise, if the non-negative remainder of b minus c modulo {m2} equals {rem2} and a is strictly less than {thresh2}, "
+            f"return rounded minus 2 times tq, then {_prose_adjust(bias2)}.\n"
+            f"   - Otherwise, return rounded plus cq minus tq, then {_prose_adjust(bias3)}."
         )
         depth = 3
     else:
         domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
-        thresh = _nonzero_int(rng, -48, 49)
-        thresh2 = _nonzero_int(rng, 12, 80)
-        code = (
-            "def solve(a, b):\n"
-            f"    q = (a + b) // {m1}\n"
-            f"    r = a % {m1}\n"
-            f"    if r == {rem_t} and b >= {thresh}:\n"
-            f"        return 2 * q - r + {bias1}\n"
-            f"    elif (a - b) % {m2} == {rem2} and a <= {thresh2}:\n"
-            f"        return q - (b // {m2}) + {bias2}\n"
-            f"    return q + (b // {m2}) + {bias3}\n"
-        )
-        desc = (
-            f"Implement `solve(a, b)` for {domain.describe()} using Python floor-division `//` and modulo `%`:\n"
-            f"Let `q = (a + b) // {m1}` and `r = a % {m1}`.\n"
-            f"- If `r == {rem_t}` and `b >= {thresh}`, return `2 * q - r + {bias1}`.\n"
-            f"- Else if `(a - b) % {m2} == {rem2}` and `a <= {thresh2}`, return `q - (b // {m2}) + {bias2}`.\n"
-            f"- Otherwise return `q + (b // {m2}) + {bias3}`."
-        )
+        variant = int(rng.integers(0, 3))
+        if variant == 0:
+            m1 = int(rng.choice([3, 4, 5, 6, 7]))
+            rem_t = int(rng.integers(0, m1))
+            thresh1 = _signed_away(rng, -64, 65, 16)
+            thresh2 = int(rng.integers(18, 84))
+            code = (
+                "def solve(a, b):\n"
+                f"    cq = (a + b + {m1 - 1}) // {m1}\n"
+                f"    r = a % {m1}\n"
+                f"    tq = b // {m2} if b >= 0 else -((-b) // {m2})\n"
+                f"    if r == {rem_t} and b >= {thresh1}:\n"
+                f"        return 2 * cq - r {_code_add(bias1)}\n"
+                f"    elif (a - b) % {m2} == {rem2} and a <= {thresh2}:\n"
+                f"        return cq - tq {_code_add(bias2)}\n"
+                f"    return cq + tq {_code_add(bias3)}\n"
+            )
+            desc = (
+                f"Compute the integer quotient-residue value for {domain.describe()} using exact integer arithmetic "
+                f"(no floating-point division or imports):\n"
+                f"1. Let cq be the ceiling quotient of a plus b divided by {m1} (the smallest integer greater than or equal to the exact quotient).\n"
+                f"2. Let r be the non-negative remainder of a modulo {m1} (the unique integer from 0 to {m1 - 1} congruent to a modulo {m1}).\n"
+                f"3. Let tq be the quotient of b divided by {m2} truncated toward zero (rounding toward zero for both positive and negative values).\n"
+                f"4. Return the first matching rule:\n"
+                f"   - If r equals {rem_t} and b is at least {thresh1}, return 2 times cq minus r, then {_prose_adjust(bias1)}.\n"
+                f"   - Otherwise, if the non-negative remainder of a minus b modulo {m2} equals {rem2} and a is at most {thresh2}, "
+                f"return cq minus tq, then {_prose_adjust(bias2)}.\n"
+                f"   - Otherwise, return cq plus tq, then {_prose_adjust(bias3)}."
+            )
+        elif variant == 1:
+            m1 = int(rng.choice([4, 6, 8]))
+            half = m1 // 2
+            rem_t = int(rng.integers(0, m1))
+            thresh1 = _signed_away(rng, -64, 65, 16)
+            thresh2 = int(rng.integers(18, 84))
+            code = (
+                "def solve(a, b):\n"
+                f"    rounded = ((a + b + {half}) // {m1}) * {m1}\n"
+                f"    tq = b // {m2} if b >= 0 else -((-b) // {m2})\n"
+                f"    sr = b - tq * {m2}\n"
+                f"    if a % {m1} == {rem_t} and b >= {thresh1}:\n"
+                f"        return rounded + sr {_code_add(bias1)}\n"
+                f"    elif (a - b) % {m2} == 0 and a > {thresh2}:\n"
+                f"        return rounded - 2 * tq {_code_add(bias2)}\n"
+                f"    return rounded + tq - sr {_code_add(bias3)}\n"
+            )
+            desc = (
+                f"Compute the nearest-multiple dispatch value for {domain.describe()} using exact integer arithmetic "
+                f"(no floating-point division or imports):\n"
+                f"1. Let rounded be the multiple of {m1} closest to a plus b, breaking exact halfway ties toward positive infinity.\n"
+                f"2. Let tq be the quotient of b divided by {m2} truncated toward zero, and let sr be the signed remainder "
+                f"equal to b minus {m2} times tq (having the same sign as b, or zero).\n"
+                f"3. Return the first matching rule:\n"
+                f"   - If the non-negative remainder of a modulo {m1} equals {rem_t} and b is at least {thresh1}, "
+                f"return rounded plus sr, then {_prose_adjust(bias1)}.\n"
+                f"   - Otherwise, if a minus b is evenly divisible by {m2} and a strictly exceeds {thresh2}, "
+                f"return rounded minus 2 times tq, then {_prose_adjust(bias2)}.\n"
+                f"   - Otherwise, return rounded plus tq minus sr, then {_prose_adjust(bias3)}."
+            )
+        else:
+            m1 = int(rng.choice([3, 4, 5, 6, 7]))
+            thresh1 = int(rng.integers(24, 80))
+            thresh2 = int(rng.integers(-76, -18))
+            code = (
+                "def solve(a, b):\n"
+                "    s = a + b\n"
+                f"    tq = s // {m1} if s >= 0 else -((-s) // {m1})\n"
+                f"    sr = s - tq * {m1}\n"
+                f"    cq = (b + {m2 - 1}) // {m2}\n"
+                f"    if sr < 0 and a >= {thresh1}:\n"
+                f"        return 2 * tq - cq {_code_add(bias1)}\n"
+                f"    elif (a - b) % {m2} == {rem2} and b <= {thresh2}:\n"
+                f"        return tq + 2 * cq {_code_add(bias2)}\n"
+                f"    return tq + cq + sr {_code_add(bias3)}\n"
+            )
+            desc = (
+                f"Compute the signed-remainder dispatch value for {domain.describe()} using exact integer arithmetic "
+                f"(no floating-point division or imports):\n"
+                f"1. Let s be a plus b. Let tq be the quotient of s divided by {m1} truncated toward zero, "
+                f"and let sr be the signed remainder equal to s minus {m1} times tq (matching the sign of s, or zero).\n"
+                f"2. Let cq be the ceiling quotient of b divided by {m2} (the smallest integer greater than or equal to the exact quotient).\n"
+                f"3. Return the first matching rule:\n"
+                f"   - If sr is strictly negative and a is at least {thresh1}, return 2 times tq minus cq, then {_prose_adjust(bias1)}.\n"
+                f"   - Otherwise, if the non-negative remainder of a minus b modulo {m2} equals {rem2} and b is at most {thresh2}, "
+                f"return tq plus 2 times cq, then {_prose_adjust(bias2)}.\n"
+                f"   - Otherwise, return tq plus cq plus sr, then {_prose_adjust(bias3)}."
+            )
         depth = 2
     return SpecItem(spec_id, split, "modular_arith", "solve", domain, desc, code, depth)
 
 
 def _gen_bitvector_8(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
+    """8-bit unsigned hardware register operations (QF_BV)."""
     domain = DomainBox(("a", "b"), (0, 0), (255, 255), logic="QF_BV", bv_width=8)
-    mask1 = int(rng.choice([0x0F, 0x3F, 0x55, 0xAA, 0x7F, 0xF0, 0x33]))
-    mask2 = int(rng.choice([0x07, 0x1F, 0x3C, 0x66, 0x99, 0xC3]))
-    sh = int(rng.choice([1, 2, 3, 4]))
-    thresh = int(rng.integers(48, 160))
-    c1 = int(rng.integers(1, 31))
+    k1 = int(rng.choice([1, 2, 3, 5, 6, 7]))
+    sl = int(rng.choice([1, 2, 3]))
+    c1 = int(rng.integers(3, 31))
+
     if ood:
-        x_thresh = min(thresh & mask1, max(0, mask1 - 2))
-        t2 = int(rng.integers(32, 224))
+        k2 = int(rng.choice([1, 2, 3, 5, 6, 7]))
+        thresh1 = int(rng.integers(56, 176))
+        thresh2 = int(rng.integers(96, 224))
+        thresh3 = int(rng.integers(48, 200))
         code = (
             "def solve(a, b):\n"
-            f"    x = ((a ^ b) & {mask1}) & 255\n"
-            f"    y = ((a >> {sh}) | ((b & {mask2}) << 1)) & 255\n"
-            f"    if x > {x_thresh} and y >= {t2}:\n"
-            f"        return ((x + y + {c1}) ^ (a & 15)) & 255\n"
-            f"    elif (a & {mask2}) == (b & {mask2}):\n"
-            f"        return ((a + b + {c1}) >> 1) & 255\n"
-            f"    return (x ^ y ^ {c1}) & 255\n"
+            f"    r = ((a << {k1}) | (a >> {8 - k1})) & 255\n"
+            "    s = ((b & 15) << 4) | (b >> 4)\n"
+            f"    m = (r & 240) | ((s >> {sl}) & 15)\n"
+            "    t = min(255, r + s)\n"
+            f"    if m >= {thresh1} and t >= {thresh2}:\n"
+            f"        return ((t ^ m) + {c1}) & 255\n"
+            f"    elif (a & 15) == (s & 15) and b > {thresh3}:\n"
+            f"        return ((r + s + m + {c1}) >> 1) & 255\n"
+            f"    m_rot = ((m << {k2}) | (m >> {8 - k2})) & 255\n"
+            f"    return (m_rot ^ t ^ {c1}) & 255\n"
         )
         desc = (
-            f"Implement `solve(a, b)` for {domain.describe()} (all results masked to 8-bit unsigned `& 255`):\n"
-            f"Let `x = ((a ^ b) & {mask1}) & 255` and `y = ((a >> {sh}) | ((b & {mask2}) << 1)) & 255`.\n"
-            f"- If `x > {x_thresh}` and `y >= {t2}`, return `((x + y + {c1}) ^ (a & 15)) & 255`.\n"
-            f"- Else if `(a & {mask2}) == (b & {mask2})`, return `((a + b + {c1}) >> 1) & 255`.\n"
-            f"- Otherwise return `(x ^ y ^ {c1}) & 255`."
+            f"Simulate an 8-bit unsigned hardware register pipeline for {domain.describe()} "
+            f"(bit 0 is the least significant bit, bit 7 is the most significant bit; return an integer in 0 to 255):\n"
+            f"1. Form byte r by circularly rotating a left by {k1} bit positions within 8 bits "
+            f"(the {k1} highest bits wrap into the {k1} lowest positions).\n"
+            f"2. Form byte s by swapping the upper 4-bit nibble (bits 4 through 7) and lower 4-bit nibble (bits 0 through 3) of b.\n"
+            f"3. Pack byte m so its upper 4 bits equal the upper 4 bits of r, and its lower 4 bits equal the 4-bit slice "
+            f"extracted from bits {sl} through {sl + 3} of s (shifted down to bit positions 0 through 3).\n"
+            f"4. Let t be the unsigned 8-bit saturating sum of r and s (their ordinary sum capped at 255).\n"
+            f"5. Return the first matching rule:\n"
+            f"   - If m is at least {thresh1} and t is at least {thresh2}, take the bitwise XOR of t and m, "
+            f"then add {c1} using wrapping 8-bit addition modulo 256.\n"
+            f"   - Otherwise, if the lower 4-bit nibble of a equals the lower 4-bit nibble of s and b strictly exceeds {thresh3}, "
+            f"take the ordinary sum of r, s, m, and {c1}, divide by 2 rounding down, and reduce modulo 256.\n"
+            f"   - Otherwise, circularly rotate m left by {k2} bit positions within 8 bits, then return its bitwise XOR with t and {c1}."
         )
         depth = 3
     else:
-        thresh2 = int(rng.integers(64, 120))
-        thresh3 = int(rng.integers(40, 200))
-        code = (
-            "def solve(a, b):\n"
-            f"    x = (a ^ b) & {mask1}\n"
-            f"    y = ((a >> {sh}) + (b & {mask2})) & 255\n"
-            f"    if a >= {thresh} and b <= {thresh2}:\n"
-            f"        return (x ^ y) & 255\n"
-            f"    elif (a & {mask2}) == (b & {mask2}) and a > {thresh3}:\n"
-            f"        return ((a + b + {c1}) >> 1) & 255\n"
-            f"    return (x + y + {c1}) & 255\n"
-        )
-        desc = (
-            f"Implement `solve(a, b)` for {domain.describe()} (all results masked to 8-bit unsigned `& 255`):\n"
-            f"Let `x = (a ^ b) & {mask1}` and `y = ((a >> {sh}) + (b & {mask2})) & 255`.\n"
-            f"- If `a >= {thresh}` and `b <= {thresh2}`, return `(x ^ y) & 255`.\n"
-            f"- Else if `(a & {mask2}) == (b & {mask2})` and `a > {thresh3}`, return `((a + b + {c1}) >> 1) & 255`.\n"
-            f"- Otherwise return `(x + y + {c1}) & 255`."
-        )
+        variant = int(rng.integers(0, 2))
+        if variant == 0:
+            thresh_a = int(rng.integers(56, 168))
+            thresh_b = int(rng.integers(64, 122))
+            thresh_a2 = int(rng.integers(48, 200))
+            use_high_nib = bool(rng.integers(0, 2))
+            nib_mask = 240 if use_high_nib else 15
+            nib_prose = "upper 4-bit nibble (bits 4 through 7)" if use_high_nib else "lower 4-bit nibble (bits 0 through 3)"
+            code = (
+                "def solve(a, b):\n"
+                f"    r = ((a << {k1}) | (a >> {8 - k1})) & 255\n"
+                "    s = ((b & 15) << 4) | (b >> 4)\n"
+                f"    f = (r >> {sl}) & 15\n"
+                f"    if a >= {thresh_a} and b <= {thresh_b}:\n"
+                "        return min(255, r + s) ^ f\n"
+                f"    elif (a & {nib_mask}) == (b & {nib_mask}) and a > {thresh_a2}:\n"
+                f"        return ((r + s + {c1}) >> 1) & 255\n"
+                f"    return ((r ^ s) + {c1}) & 255\n"
+            )
+            desc = (
+                f"Simulate an 8-bit unsigned hardware register operation for {domain.describe()} "
+                f"(bit 0 is the least significant bit, bit 7 is the most significant bit; return an integer in 0 to 255):\n"
+                f"1. Form byte r by circularly rotating a left by {k1} bit positions within 8 bits "
+                f"(the {k1} highest bits wrap into the {k1} lowest positions).\n"
+                f"2. Form byte s by swapping the upper 4-bit nibble (bits 4 through 7) and lower 4-bit nibble (bits 0 through 3) of b.\n"
+                f"3. Extract the 4-bit unsigned integer f from bits {sl} through {sl + 3} of r (shifted down to bit positions 0 through 3).\n"
+                f"4. Return the first matching rule:\n"
+                f"   - If a is at least {thresh_a} and b is at most {thresh_b}, compute the unsigned 8-bit saturating sum "
+                f"of r and s (their ordinary sum capped at 255) and return its bitwise XOR with f.\n"
+                f"   - Otherwise, if the {nib_prose} of a equals the {nib_prose} of b and a strictly exceeds {thresh_a2}, "
+                f"compute the ordinary sum of r, s, and {c1}, divide by 2 rounding down, and reduce modulo 256.\n"
+                f"   - Otherwise, take the bitwise XOR of r and s, then add {c1} using wrapping 8-bit addition modulo 256."
+            )
+        else:
+            thresh_a = int(rng.integers(134, 194))
+            thresh_b = int(rng.integers(56, 172))
+            thresh_b2 = int(rng.integers(48, 200))
+            code = (
+                "def solve(a, b):\n"
+                f"    r = ((b >> {k1}) | (b << {8 - k1})) & 255\n"
+                "    p = (a & 240) | (r & 15)\n"
+                f"    if a >= {thresh_a} and b >= {thresh_b}:\n"
+                f"        return min(255, p + r) ^ {c1}\n"
+                f"    elif ((a >> {sl}) & 7) == ((b >> {sl}) & 7) and b > {thresh_b2}:\n"
+                f"        return ((255 - p) + {c1}) & 255\n"
+                f"    return (p + r + {c1}) & 255\n"
+            )
+            desc = (
+                f"Simulate an 8-bit unsigned hardware register operation for {domain.describe()} "
+                f"(bit 0 is the least significant bit, bit 7 is the most significant bit; return an integer in 0 to 255):\n"
+                f"1. Form byte r by circularly rotating b right by {k1} bit positions within 8 bits "
+                f"(the {k1} lowest bits wrap into the {k1} highest positions).\n"
+                f"2. Pack byte p so its upper 4 bits (bits 4 through 7) come from the upper 4 bits of a, "
+                f"and its lower 4 bits (bits 0 through 3) come from the lower 4 bits of r.\n"
+                f"3. Return the first matching rule:\n"
+                f"   - If a is at least {thresh_a} and b is at least {thresh_b}, compute the unsigned 8-bit saturating sum "
+                f"of p and r (capped at 255) and return its bitwise XOR with {c1}.\n"
+                f"   - Otherwise, if the 3-bit slice at bits {sl} through {sl + 2} of a equals the corresponding 3-bit slice of b "
+                f"and b strictly exceeds {thresh_b2}, take the bitwise 8-bit complement of p (flipping all 8 bits) and add {c1} modulo 256.\n"
+                f"   - Otherwise, return the wrapping 8-bit sum of p, r, and {c1} modulo 256."
+            )
         depth = 2
     return SpecItem(spec_id, split, "bitvector_8", "solve", domain, desc, code, depth)
 
 
 def _gen_interval_clamp(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
-    k1 = int(rng.choice([1, 2, 3]))
-    k2 = int(rng.choice([1, 2]))
+    """1D closed interval overlap/gap length & asymmetric deadband projection (QF_LIA)."""
+    k1 = int(rng.choice([2, 3]))
+    k2 = int(rng.choice([1, 2, 3]))
+    bias1 = _signed_away(rng, -11, 12, 2)
+    bias2 = _signed_away(rng, -11, 12, 2)
+
     if ood:
-        lo = int(rng.integers(-20, -2))
-        hi = int(rng.integers(3, 21))
-        mid = int(rng.integers(lo + 1, hi))
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
+        hw = int(rng.integers(4, 9))
+        db_lo = int(rng.integers(-10, -3))
+        db_hi = int(rng.integers(4, 11))
+        c_lo = int(rng.integers(-22, -10))
+        c_hi = int(rng.integers(10, 23))
+        min_ov = int(rng.integers(2, hw + 1))
+        t_c = int(rng.integers(-11, -2))
         code = (
             "def solve(a, b, c):\n"
-            f"    s = max({lo}, min({hi}, a + b))\n"
-            f"    if s >= {mid} and c > 0:\n"
-            f"        return {k1} * s + min(c, {hi})\n"
-            f"    elif s <= {lo + 3}:\n"
-            f"        return s - {k2} * abs(c)\n"
-            f"    return s + max({lo}, min({hi}, b - c))\n"
+            "    lo1 = min(a, b)\n"
+            "    hi1 = max(a, b)\n"
+            f"    lo2 = c - {hw}\n"
+            f"    hi2 = c + {hw}\n"
+            "    ov = max(0, min(hi1, hi2) - max(lo1, lo2))\n"
+            "    gap = max(0, max(lo1 - hi2, lo2 - hi1))\n"
+            "    raw = a + b - c\n"
+            f"    if raw > {db_hi}:\n"
+            f"        d = raw - {db_hi}\n"
+            f"    elif raw < {db_lo}:\n"
+            f"        d = raw + {-db_lo}\n"
+            "    else:\n"
+            "        d = 0\n"
+            f"    s = max({c_lo}, min({c_hi}, d))\n"
+            f"    if ov >= {min_ov} and s > 0:\n"
+            f"        return {k1} * ov + s {_code_add(bias1)}\n"
+            f"    elif gap > 0 and c <= {t_c}:\n"
+            f"        return s - {k2} * gap {_code_add(bias2)}\n"
+            "    return s + ov - gap\n"
         )
         desc = (
-            f"Implement `solve(a, b, c)` for {domain.describe()}:\n"
-            f"First clamp `s = max({lo}, min({hi}, a + b))`.\n"
-            f"- If `s >= {mid}` and `c > 0`, return `{k1} * s + min(c, {hi})`.\n"
-            f"- Else if `s <= {lo + 3}`, return `s - {k2} * abs(c)`.\n"
-            f"- Otherwise return `s + max({lo}, min({hi}, b - c))`."
+            f"Compute the interval-deadband score for {domain.describe()}:\n"
+            f"1. Form closed interval I1 with endpoints a and b (ordered from smaller to larger), "
+            f"and closed interval I2 centered at c with half-width {hw} (from c minus {hw} to c plus {hw}).\n"
+            f"2. Let ov be the continuous intersection length of I1 and I2 (the smaller upper endpoint minus the larger lower endpoint "
+            f"when they intersect, or 0 if disjoint). Let gap be their separation distance (0 if they intersect, otherwise the distance "
+            f"between their closest endpoints).\n"
+            f"3. Apply an asymmetric deadband from {db_lo} to {db_hi} to raw equal to a plus b minus c: "
+            f"values inside the closed deadband map to 0, values strictly above {db_hi} decrease by {db_hi}, "
+            f"and values strictly below {db_lo} shift upward by {-db_lo} (adding {-db_lo} to raw). "
+            f"Clamp this deadband output to the closed range from {c_lo} to {c_hi} to obtain s.\n"
+            f"4. Return the first matching rule:\n"
+            f"   - If ov is at least {min_ov} and s is strictly positive, return {k1} times ov plus s, then {_prose_adjust(bias1)}.\n"
+            f"   - Otherwise, if I1 and I2 are disjoint (gap strictly positive) and c is at most {t_c}, "
+            f"return s minus {_prose_scale(k2, 'gap')}, then {_prose_adjust(bias2)}.\n"
+            f"   - Otherwise, return s plus ov minus gap."
         )
         depth = 3
     else:
-        lo = int(rng.integers(-56, -16))
-        hi = int(rng.integers(16, 57))
-        mid = _nonzero_int(rng, lo + 8, hi - 7)
-        t_a = int(rng.integers(16, 84))
-        lo_cut = lo + int(rng.integers(6, 14))
         domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
-        code = (
-            "def solve(a, b):\n"
-            f"    s = max({lo}, min({hi}, a - b))\n"
-            f"    if s >= {mid} and a >= {t_a}:\n"
-            f"        return {k1} * s - {mid}\n"
-            f"    elif s < {lo_cut}:\n"
-            f"        return {k2} * s + {hi}\n"
-            f"    return s + abs(b)\n"
-        )
-        desc = (
-            f"Implement `solve(a, b)` for {domain.describe()}:\n"
-            f"First clamp `s = max({lo}, min({hi}, a - b))`.\n"
-            f"- If `s >= {mid}` and `a >= {t_a}`, return `{k1} * s - {mid}`.\n"
-            f"- Else if `s < {lo_cut}`, return `{k2} * s + {hi}`.\n"
-            f"- Otherwise return `s + abs(b)`."
-        )
+        variant = int(rng.integers(0, 2))
+        if variant == 0:
+            win_lo = int(rng.integers(-54, -18))
+            win_hi = int(rng.integers(18, 55))
+            min_ov = int(rng.integers(10, min(28, (win_hi - win_lo) // 2)))
+            t_a = int(rng.integers(24, 86))
+            t_b = int(rng.integers(-72, -16))
+            code = (
+                "def solve(a, b):\n"
+                "    lo = min(a, b)\n"
+                "    hi = max(a, b)\n"
+                f"    ov = max(0, min(hi, {win_hi}) - max(lo, {win_lo}))\n"
+                f"    gap = max(0, max(lo - {win_hi}, {win_lo} - hi))\n"
+                f"    if ov >= {min_ov} and a > {t_a}:\n"
+                f"        return {k1} * ov + (hi - lo) {_code_add(bias1)}\n"
+                f"    elif gap > 0 and b <= {t_b}:\n"
+                f"        return -{k2} * gap {_code_add(bias2)}\n"
+                "    return ov - gap + lo\n"
+            )
+            desc = (
+                f"Compute the closed-interval comparison metric for {domain.describe()}:\n"
+                f"1. Form the closed interval I whose endpoints are a and b (lower endpoint is the smaller of a and b, "
+                f"upper endpoint is the larger). Compare I against the fixed closed window W from {win_lo} to {win_hi}.\n"
+                f"2. Let ov be the continuous overlap length of I and W (the smaller upper endpoint minus the larger lower endpoint "
+                f"when I and W share at least one point, or 0 when disjoint).\n"
+                f"3. Let gap be the separation distance between I and W (0 when they intersect, otherwise the distance between their closest endpoints).\n"
+                f"4. Return the first matching rule:\n"
+                f"   - If ov is at least {min_ov} and a strictly exceeds {t_a}, return {k1} times ov plus the span of I "
+                f"(its upper endpoint minus its lower endpoint), then {_prose_adjust(bias1)}.\n"
+                f"   - Otherwise, if I and W are disjoint (gap strictly positive) and b is at most {t_b}, "
+                f"return {_prose_scale(-k2, 'gap')}, then {_prose_adjust(bias2)}.\n"
+                f"   - Otherwise, return ov minus gap plus the lower endpoint of I."
+            )
+        else:
+            db_lo = int(rng.integers(-40, -14))
+            db_hi = int(rng.integers(14, 41))
+            c_lo = int(rng.integers(-66, -28))
+            c_hi = int(rng.integers(28, 67))
+            mid = int(rng.integers(10, c_hi - 8))
+            lo_cut = int(rng.integers(c_lo + 8, -9))
+            t_a = int(rng.integers(24, 86))
+            t_b = int(rng.integers(18, 76))
+            code = (
+                "def solve(a, b):\n"
+                "    raw = a - b\n"
+                f"    if raw > {db_hi}:\n"
+                f"        d = raw - {db_hi}\n"
+                f"    elif raw < {db_lo}:\n"
+                f"        d = raw + {-db_lo}\n"
+                "    else:\n"
+                "        d = 0\n"
+                f"    s = max({c_lo}, min({c_hi}, d))\n"
+                f"    if s >= {mid} and a >= {t_a}:\n"
+                f"        return {k1} * s - {mid} {_code_add(bias1)}\n"
+                f"    elif s < {lo_cut} and b >= {t_b}:\n"
+                f"        return {k2} * s + {c_hi} {_code_add(bias2)}\n"
+                f"    return s + max({db_lo}, min({db_hi}, b))\n"
+            )
+            desc = (
+                f"Compute the asymmetric deadband controller output for {domain.describe()}:\n"
+                f"1. Let raw be a minus b. Apply an asymmetric deadband from {db_lo} to {db_hi} to raw: "
+                f"values inside the closed deadband map to 0, values strictly above {db_hi} decrease by {db_hi}, "
+                f"and values strictly below {db_lo} shift upward by {-db_lo} (adding {-db_lo} to raw).\n"
+                f"2. Clamp this deadband output to the closed range from {c_lo} to {c_hi} to obtain s.\n"
+                f"3. Return the first matching rule:\n"
+                f"   - If s is at least {mid} and a is at least {t_a}, return {k1} times s minus {mid}, then {_prose_adjust(bias1)}.\n"
+                f"   - Otherwise, if s is strictly less than {lo_cut} and b is at least {t_b}, "
+                f"return {_prose_scale(k2, 's')} plus {c_hi}, then {_prose_adjust(bias2)}.\n"
+                f"   - Otherwise, return s plus the value of b clamped to the closed deadband from {db_lo} to {db_hi}."
+            )
         depth = 2
     return SpecItem(spec_id, split, "interval_clamp", "solve", domain, desc, code, depth)
 
 
 def _gen_bounded_loop(rng: np.random.Generator, spec_id: str, split: str, ood: bool) -> SpecItem:
-    n_iters = int(rng.choice([5, 6, 7])) if ood else int(rng.choice([3, 4, 5]))
-    step_add = int(rng.integers(1, 5))
-    step_sub = int(rng.integers(1, 5))
+    """Discrete finite-horizon state-machine / reflected walk / inventory simulation (QF_LIA)."""
+    step_add = int(rng.integers(2, 6))
+    step_sub = int(rng.integers(2, 6))
+    pen = int(rng.integers(2, 7))
+    bonus = _signed_away(rng, -11, 12, 3)
+
     if ood:
-        thresh = _nonzero_int(rng, -8, 9)
+        n_steps = int(rng.choice([5, 6]))
+        lo = int(rng.integers(-22, -13))
+        hi = int(rng.integers(14, 23))
+        thresh = _signed_away(rng, -8, 9, 2)
+        post_t1 = _signed_away(rng, lo + 5, hi - 4, 2)
+        post_t2 = int(rng.integers(-10, -2))
         domain = DomainBox(("a", "b", "c"), (-16, -16, -16), (15, 15, 15), logic="QF_LIA")
         code = (
             "def solve(a, b, c):\n"
-            "    acc = a\n"
-            f"    for i in range({n_iters}):\n"
-            f"        if acc + b >= {thresh} + i:\n"
-            f"            acc = acc - {step_sub} + (c if i % 2 == 0 else 0)\n"
-            f"        else:\n"
-            f"            acc = acc + {step_add} + i\n"
-            "    return acc\n"
+            f"    s = max({lo}, min({hi}, a))\n"
+            "    bounces = 0\n"
+            "    peak = s\n"
+            f"    for t in range(1, {n_steps + 1}):\n"
+            f"        if s + b >= t {_code_add(thresh)}:\n"
+            f"            s = s - {step_sub} + (c if t % 2 == 0 else -t)\n"
+            "        else:\n"
+            f"            s = s + {step_add} + (t if t % 2 == 1 else -c)\n"
+            f"        if s > {hi}:\n"
+            f"            s = {2 * hi} - s\n"
+            "            bounces += 1\n"
+            f"        elif s < {lo}:\n"
+            f"            s = {2 * lo} - s\n"
+            "            bounces += 1\n"
+            "        if s > peak:\n"
+            "            peak = s\n"
+            f"    total = s + peak - {pen} * bounces\n"
+            f"    if s >= {post_t1} and c <= {post_t2}:\n"
+            f"        return total {_code_add(bonus)}\n"
+            "    return total\n"
         )
         desc = (
-            f"Implement `solve(a, b, c)` for {domain.describe()}:\n"
-            f"Start with `acc = a`. For `i` in `range({n_iters})` (`0` to `{n_iters - 1}`):\n"
-            f"- If `acc + b >= {thresh} + i`, set `acc = acc - {step_sub} + (c if i % 2 == 0 else 0)`.\n"
-            f"- Otherwise set `acc = acc + {step_add} + i`.\n"
-            f"Return the final `acc`."
+            f"Simulate a {n_steps}-step reflected discrete controller for {domain.describe()}:\n"
+            f"1. Initialize state s to a clamped into the closed corridor from {lo} to {hi}, set bounces to 0, and set peak to the initial s.\n"
+            f"2. Repeat for each step number t from 1 through {n_steps} inclusive:\n"
+            f"   - If s plus b is at least {_prose_offset('t', thresh)}, decrease s by {step_sub}, and additionally add c on even steps or subtract t on odd steps.\n"
+            f"   - Otherwise, increase s by {step_add}, and additionally add t on odd steps or subtract c on even steps.\n"
+            f"   - Immediately check the corridor walls once: if s strictly exceeds {hi}, reflect s symmetrically across {hi} "
+            f"(moving it as far below {hi} as it exceeded {hi}) and increment bounces by 1; "
+            f"otherwise, if s is strictly below {lo}, reflect s symmetrically across {lo} "
+            f"(moving it as far above {lo} as it fell below {lo}) and increment bounces by 1.\n"
+            f"   - After wall reflection, update peak to the larger of peak and s.\n"
+            f"3. After all {n_steps} steps, let total be the final s plus peak minus {pen} times bounces.\n"
+            f"4. If the final s is at least {post_t1} and c is at most {post_t2}, return total after you {_prose_adjust(bonus)}; otherwise return total."
         )
         depth = 3
     else:
-        thresh = _nonzero_int(rng, -24, 25)
-        post_t1 = _nonzero_int(rng, -32, 33)
-        post_t2 = int(rng.integers(-64, -12))
-        bias1 = int(rng.integers(2, 9))
+        n_steps = int(rng.choice([4, 5]))
+        lo = int(rng.integers(-54, -24))
+        hi = int(rng.integers(24, 55))
+        thresh = _signed_away(rng, -24, 25, 4)
+        post_t1 = _signed_away(rng, lo + 10, hi - 9, 4)
+        post_t2 = int(rng.integers(-92, -52))
         domain = DomainBox(("a", "b"), (-128, -128), (127, 127), logic="QF_LIA")
-        code = (
-            "def solve(a, b):\n"
-            "    acc = a\n"
-            f"    for i in range({n_iters}):\n"
-            f"        if acc >= b + {thresh}:\n"
-            f"            acc = acc - {step_sub} - i\n"
-            f"        else:\n"
-            f"            acc = acc + {step_add} + i\n"
-            f"    if acc >= {post_t1} and b <= {post_t2}:\n"
-            f"        return acc + {bias1}\n"
-            "    return acc\n"
-        )
-        desc = (
-            f"Implement `solve(a, b)` for {domain.describe()}:\n"
-            f"Start with `acc = a`. For `i` in `range({n_iters})` (`0` to `{n_iters - 1}`):\n"
-            f"- If `acc >= b + {thresh}`, set `acc = acc - {step_sub} - i`.\n"
-            f"- Otherwise set `acc = acc + {step_add} + i`.\n"
-            f"After the loop, if `acc >= {post_t1}` and `b <= {post_t2}`, return `acc + {bias1}`; otherwise return `acc`."
-        )
+        variant = int(rng.integers(0, 2))
+        if variant == 0:
+            code = (
+                "def solve(a, b):\n"
+                f"    s = max({lo}, min({hi}, a))\n"
+                "    bounces = 0\n"
+                f"    for t in range(1, {n_steps + 1}):\n"
+                f"        if s >= b {_code_add(thresh)}:\n"
+                f"            s = s - {step_sub}\n"
+                "            if t % 2 == 1:\n"
+                "                s = s - t\n"
+                "        else:\n"
+                f"            s = s + {step_add}\n"
+                "            if t % 2 == 0:\n"
+                "                s = s + t\n"
+                f"        if s > {hi}:\n"
+                f"            s = {2 * hi} - s\n"
+                "            bounces += 1\n"
+                f"        elif s < {lo}:\n"
+                f"            s = {2 * lo} - s\n"
+                "            bounces += 1\n"
+                f"    total = s - {pen} * bounces\n"
+                f"    if s >= {post_t1} and b <= {post_t2}:\n"
+                f"        return total {_code_add(bonus)}\n"
+                "    return total\n"
+            )
+            desc = (
+                f"Simulate a {n_steps}-step reflected random-walk controller for {domain.describe()}:\n"
+                f"1. Initialize state s to a clamped into the closed corridor from {lo} to {hi}, and set bounces to 0.\n"
+                f"2. Repeat for each step number t from 1 through {n_steps} inclusive:\n"
+                f"   - If s is at least {_prose_offset('b', thresh)}, decrease s by {step_sub} (and on odd steps subtract an extra t).\n"
+                f"   - Otherwise, increase s by {step_add} (and on even steps add an extra t).\n"
+                f"   - Immediately check the corridor walls once: if s strictly exceeds {hi}, reflect s symmetrically across {hi} "
+                f"(moving it as far below {hi} as it exceeded {hi}) and increment bounces by 1; "
+                f"otherwise, if s is strictly below {lo}, reflect s symmetrically across {lo} "
+                f"(moving it as far above {lo} as it fell below {lo}) and increment bounces by 1.\n"
+                f"3. After all {n_steps} steps, let total be the final s minus {pen} times bounces.\n"
+                f"4. If the final s is at least {post_t1} and b is at most {post_t2}, return total after you {_prose_adjust(bonus)}; otherwise return total."
+            )
+        else:
+            code = (
+                "def solve(a, b):\n"
+                f"    s = max({lo}, min({hi}, a))\n"
+                "    peak = s\n"
+                "    breaches = 0\n"
+                f"    for t in range(1, {n_steps + 1}):\n"
+                f"        if s < b {_code_add(thresh)}:\n"
+                f"            s = s + {step_add}\n"
+                "            if t % 2 == 1:\n"
+                "                s = s + t\n"
+                "        else:\n"
+                f"            s = s - {step_sub}\n"
+                "            if t % 2 == 0:\n"
+                "                s = s - t\n"
+                f"        if s > {hi}:\n"
+                f"            s = {hi}\n"
+                "            breaches += 1\n"
+                f"        elif s < {lo}:\n"
+                f"            s = {lo}\n"
+                "            breaches += 1\n"
+                "        if s > peak:\n"
+                "            peak = s\n"
+                f"    total = s + peak - {pen} * breaches\n"
+                f"    if s >= {post_t1} and b <= {post_t2}:\n"
+                f"        return total {_code_add(bonus)}\n"
+                "    return total\n"
+            )
+            desc = (
+                f"Simulate a {n_steps}-step clamped inventory controller for {domain.describe()}:\n"
+                f"1. Initialize inventory level s to a clamped into the closed capacity range from {lo} to {hi}, "
+                f"set peak to the initial s, and set breaches to 0.\n"
+                f"2. Repeat for each step number t from 1 through {n_steps} inclusive:\n"
+                f"   - If s is strictly less than {_prose_offset('b', thresh)}, restock by adding {step_add} (and on odd steps add an extra t).\n"
+                f"   - Otherwise, draw down by subtracting {step_sub} (and on even steps subtract an extra t).\n"
+                f"   - If s strictly exceeds {hi}, clamp s to {hi} and increment breaches by 1; "
+                f"otherwise, if s is strictly below {lo}, clamp s to {lo} and increment breaches by 1.\n"
+                f"   - After clamping, update peak to the larger of peak and s.\n"
+                f"3. After all {n_steps} steps, let total be the final s plus peak minus {pen} times breaches.\n"
+                f"4. If the final s is at least {post_t1} and b is at most {post_t2}, return total after you {_prose_adjust(bonus)}; otherwise return total."
+            )
         depth = 2
     return SpecItem(spec_id, split, "bounded_loop", "solve", domain, desc, code, depth)
 

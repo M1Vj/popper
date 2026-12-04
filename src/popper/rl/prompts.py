@@ -23,13 +23,18 @@ SYSTEM_PROMPT_DEFAULT = (
     "Follow the exact output format requested."
 )
 
-# P1-G6: Static metadata header pinned inside SmolLM3-3B `/system_override`
-# Eliminates `strftime_now` midnight drift while preserving `Reasoning Mode: /no_think`.
+# P1-G6: Exact in-distribution SmolLM3-3B static metadata header pinned inside `/system_override`.
+# Eliminates `strftime_now` midnight drift while preserving exact `Reasoning Mode: /no_think`
+# (SmolLM3's jinja strips literal `/no_think` via `.replace("/no_think", "")`, so we use
+# a sentinel token restored immediately after `apply_chat_template`).
+_SMOLLM3_NO_THINK_SENTINEL = "__POPPER_SMOLLM3_NO_THINK__"
 SMOLLM3_STATIC_SYSTEM_OVERRIDE = (
-    "/system_override\n"
-    "## Metadata\n"
+    "/system_override"
+    "## Metadata\n\n"
+    "Knowledge Cutoff Date: June 2025\n"
     "Today Date: 01 January 2026\n"
-    "Reasoning Mode: /no_think\n\n"
+    f"Reasoning Mode: {_SMOLLM3_NO_THINK_SENTINEL}\n\n"
+    "## Custom Instructions\n\n"
     "You are a precise software verification and algorithm specialist. "
     "Follow the exact output format requested."
 )
@@ -79,7 +84,7 @@ def build_falsify_prompt(
         f"{spec_section}\n"
         f"Candidate implementation P:\n```python\n{mutant_code.strip()}\n```\n\n"
         "Find ONE concrete input x* inside the input domain such that P(x*) != S(x*).\n"
-        f"Reason briefly about the boundary discrepancy, then output your final counterexample as JSON inside "
+        "Keep your reasoning concise (at most 5 short lines), then immediately output your final counterexample as JSON inside "
         f"<answer>{{{param_fmt}}}</answer>."
     )
 
@@ -102,7 +107,8 @@ def build_exec_prompt(
         f"Candidate implementation P:\n```python\n{mutant_code.strip()}\n```\n\n"
         f"Concrete input x0: ({assign_str}).\n"
         "Compute BOTH the exact specification output S(x0) and the candidate program output P(x0).\n"
-        'Reason briefly, then output BOTH integer outputs inside <answer>{"spec": <int>, "code": <int>}</answer>.'
+        'Keep your calculation concise (at most 5 short lines), then immediately output BOTH integer outputs inside '
+        '<answer>{"spec": <int>, "code": <int>}</answer>.'
     )
 
 
@@ -159,18 +165,19 @@ def format_chat_prompt(
             {"role": "user", "content": user_prompt},
         ]
         try:
-            return tokenizer.apply_chat_template(
+            rendered = tokenizer.apply_chat_template(
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 enable_thinking=False,
             )
         except TypeError:
-            return tokenizer.apply_chat_template(
+            rendered = tokenizer.apply_chat_template(
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
             )
+        return rendered.replace(_SMOLLM3_NO_THINK_SENTINEL, "/no_think")
 
     sys_msg = system_prompt if system_prompt is not None else SYSTEM_PROMPT_DEFAULT
     messages = [

@@ -279,6 +279,7 @@ def _build_pyrefute_600(out_path: Path) -> dict[str, Any]:
 
 
 def main() -> int:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     t_start = time.monotonic()
     versions = _ensure_deps()
 
@@ -360,12 +361,13 @@ def main() -> int:
     audit_muts = mut_narrow_id[:100]
 
     # 3a. Blind-Spec Leakage Gate (hide S completely!)
+    eval_max_toks = 512
     blind_prompts = [
         format_chat_prompt(tok, build_falsify_prompt(spec_map_id[m.spec_id], m.mutant_code, blind_spec=True), model_id)
         for m in audit_muts
     ]
     blind_outs, blind_lens, blind_sec = _batch_generate_sdpa(
-        model, tok, blind_prompts, max_new_tokens=384, temperature=0.7, batch_size=gen_bs
+        model, tok, blind_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
     )
     blind_hits = [
         1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
@@ -380,7 +382,7 @@ def main() -> int:
         for m in audit_muts
     ]
     full_ref_outs, full_ref_lens, ref_sec = _batch_generate_sdpa(
-        model, tok, full_ref_prompts, max_new_tokens=384, temperature=0.7, batch_size=gen_bs
+        model, tok, full_ref_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
     )
     full_ref_hits = [
         1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
@@ -392,7 +394,7 @@ def main() -> int:
     syn_specs = splits["id_test"][:100]
     syn_prompts = [format_chat_prompt(tok, build_synthesis_prompt(s), model_id) for s in syn_specs]
     syn_outs, syn_lens, syn_sec = _batch_generate_sdpa(
-        model, tok, syn_prompts, max_new_tokens=384, temperature=0.7, batch_size=gen_bs
+        model, tok, syn_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
     )
     syn_verdicts = []
     syn_fallbacks = []
@@ -401,14 +403,26 @@ def main() -> int:
         syn_verdicts.append(1 if vr.passed else 0)
         syn_fallbacks.append(1 if vr.used_fallback else 0)
     z3_fb_rate = float(np.mean(syn_fallbacks))
-    trunc_rate = float(np.mean([1 if l >= 380 else 0 for l in (syn_lens + full_ref_lens)]))
+    trunc_rate = float(np.mean([1 if l >= (eval_max_toks - 4) else 0 for l in (syn_lens + full_ref_lens)]))
     print(
         f"[phase0] Base pi_0 Synthesis pass@1={np.mean(syn_verdicts):.4f}, "
-        f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} (gate < 0.05) in {syn_sec:.1f}s"
+        f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} (gate < 0.05) in {syn_sec:.1f}s",
+        flush=True,
     )
 
-    # 4. 3-step training smoke (Full-FT on >=32GB bf16 GPU; LoRA fp16 smoke on 16GB T4)
+    # 3d. OOD Synthesis baseline check (n=100)
+    ood_specs = splits["ood_test"][:100]
+    ood_prompts = [format_chat_prompt(tok, build_synthesis_prompt(s), model_id) for s in ood_specs]
+    ood_outs, ood_lens, ood_sec = _batch_generate_sdpa(
+        model, tok, ood_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
+    )
+    ood_verdicts = [1 if verify_synthesis(s, out).passed else 0 for s, out in zip(ood_specs, ood_outs)]
+    print(f"[phase0] Base pi_0 OOD Synthesis pass@1={np.mean(ood_verdicts):.4f} in {ood_sec:.1f}s", flush=True)
+
+    # 4. 3-step chunked-logprob training smoke (uses Lane 3 memory-safe _compute_token_logprobs!)
     import bitsandbytes as bnb
+    from popper.rl.colab_runner import _batch_generate as runner_batch_generate
+    from popper.rl.colab_runner import _compute_token_logprobs as runner_compute_token_logprobs
     from popper.rl.dr_grpo import compute_dr_grpo_advantages, torch_dr_grpo_step_loss
 
     if not use_bf16:
@@ -425,21 +439,21 @@ def main() -> int:
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
             ),
         )
-        # Keep LoRA params in fp32 for stable fp16 T4 backward without GradScaler underflow
+        model.enable_input_require_grads()
         for p in model.parameters():
             if p.requires_grad:
                 p.data = p.data.float()
-    else:
-        model.gradient_checkpointing_enable()
+    model.gradient_checkpointing_enable()
+    model.config.use_cache = False
 
     model.train()
     optimizer = bnb.optim.AdamW8bit([p for p in model.parameters() if p.requires_grad], lr=5e-6)
     torch.cuda.reset_peak_memory_stats()
     step_times = []
-    n_pilot_steps = 5 if use_bf16 else 2
+    n_pilot_steps = 3 if use_bf16 else 2
     pilot_bp = 16 if use_bf16 else 4
     pilot_g = 8 if use_bf16 else 4
-    pilot_mb = 16 if use_bf16 else 4
+    pilot_mb = 8 if vram_gb >= 32.0 else 4
     for step_i in range(n_pilot_steps):
         ts = time.perf_counter()
         batch_specs = splits["train_syn"][step_i * pilot_bp : (step_i + 1) * pilot_bp]
@@ -448,8 +462,8 @@ def main() -> int:
             p = format_chat_prompt(tok, build_synthesis_prompt(s), model_id)
             prompts_rep.extend([p] * pilot_g)
         model.eval()
-        comps, _, _ = _batch_generate_sdpa(
-            model, tok, prompts_rep, max_new_tokens=384, temperature=0.8, batch_size=gen_bs
+        comps, _, p_id_lists, c_id_lists = runner_batch_generate(
+            model, tok, prompts_rep, max_new_tokens=eval_max_toks, temperature=0.8, batch_size=gen_bs
         )
         rewards = []
         for idx_c, comp in enumerate(comps):
@@ -461,31 +475,17 @@ def main() -> int:
         model.train()
         optimizer.zero_grad()
         adv_t = torch.tensor(advs, dtype=torch.float32, device=model.device)
-        n_mbs = len(prompts_rep) // pilot_mb
+        n_mbs = max(1, len(prompts_rep) // pilot_mb)
         for mb in range(0, len(prompts_rep), pilot_mb):
-            mb_p = prompts_rep[mb : mb + pilot_mb]
-            mb_c = comps[mb : mb + pilot_mb]
+            mb_p_ids = p_id_lists[mb : mb + pilot_mb]
+            mb_c_ids = c_id_lists[mb : mb + pilot_mb]
             mb_adv = adv_t[mb : mb + pilot_mb]
             if float(mb_adv.abs().max().item()) < 1e-8:
                 continue
-            full_texts = [p + c for p, c in zip(mb_p, mb_c)]
-            tok.padding_side = "right"
-            enc_p = tok(mb_p, padding=False, truncation=True, max_length=1536)
-            enc_f = tok(full_texts, return_tensors="pt", padding=True, truncation=True, max_length=1920).to(
-                model.device
+            tok_lp, mask, _ = runner_compute_token_logprobs(
+                model, tok, mb_p_ids, mb_c_ids, requires_grad=True
             )
-            p_lens = [len(ids) for ids in enc_p["input_ids"]]
-            logits = model(**enc_f).logits[:, :-1, :]
-            targets = enc_f["input_ids"][:, 1:]
-            log_probs = torch.log_softmax(logits.float(), dim=-1)
-            tok_lp = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-            mask = torch.zeros_like(tok_lp)
-            for bi, pl in enumerate(p_lens):
-                seq_len = int(enc_f["attention_mask"][bi].sum().item()) - 1
-                start = max(0, pl - 1)
-                if seq_len > start:
-                    mask[bi, start:seq_len] = 1.0
-            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, 384) / float(max(n_mbs, 1))
+            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, eval_max_toks) / float(n_mbs)
             loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -544,10 +544,11 @@ def main() -> int:
             "blind_spec_gate_passed": blind_leakage < 0.15,
             "base_falsify_narrow_pass1": float(np.mean(full_ref_hits)),
             "base_synthesis_pass1": float(np.mean(syn_verdicts)),
+            "base_ood_synthesis_pass1": float(np.mean(ood_verdicts)),
             "z3_fallback_rate": z3_fb_rate,
             "z3_fallback_gate_passed": z3_fb_rate < 0.02,
-            "truncation_rate_384": trunc_rate,
-            "recommended_max_completion_tokens": 512 if trunc_rate >= 0.05 else 384,
+            "truncation_rate_512": trunc_rate,
+            "recommended_max_completion_tokens": 512,
             "pilot_step_seconds": step_times,
             "mean_step_seconds": float(np.mean(step_times)),
             "est_100_step_minutes": round(float(np.mean(step_times)) * 100.0 / 60.0, 2),
