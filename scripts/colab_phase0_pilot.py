@@ -345,7 +345,7 @@ def main() -> int:
 
     # 3. Load primary Qwen2.5-Coder-1.5B-Instruct (auto bf16 on Ampere+ / fp16 on T4 sm_75)
     model_id = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
     model_dtype = torch.bfloat16 if use_bf16 else torch.float16
     gen_bs = 50 if vram_gb >= 32.0 else 16
     print(f"[phase0] Loading {model_id} dtype={model_dtype} gen_bs={gen_bs}", flush=True)

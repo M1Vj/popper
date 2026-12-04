@@ -132,6 +132,7 @@ def _batch_generate(
     top_p: float = 0.95,
     batch_size: int = 128,
     stop_strings: list[str] | None = None,
+    stop_on_code_fence: bool = False,
 ) -> tuple[list[str], list[int], list[list[int]], list[list[int]]]:
     """Batched generation returning `(texts, lengths, prompt_id_lists, completion_id_lists)`.
 
@@ -171,6 +172,40 @@ def _batch_generate(
     prev_cache = getattr(model.config, "use_cache", True)
     model.config.use_cache = True
     cur_bs = max(1, int(batch_size))
+    from transformers import StoppingCriteria, StoppingCriteriaList
+
+    class _CodeFenceBatchStop(StoppingCriteria):
+        """Stop batch generation early once every sequence emitted EOS or closed a ```...``` def block."""
+
+        def __init__(self, tok: Any, start_len: int, eos_ids: set[int], check_every: int = 16) -> None:
+            self._tok = tok
+            self._start_len = start_len
+            self._eos_ids = eos_ids
+            self._check_every = check_every
+            self._done: list[bool] = []
+
+        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+            gen_len = int(input_ids.shape[1]) - self._start_len
+            if gen_len < 32 or (gen_len % self._check_every) != 0:
+                return False
+            bsz = int(input_ids.shape[0])
+            if len(self._done) != bsz:
+                self._done = [False] * bsz
+            all_done = True
+            for bi in range(bsz):
+                if self._done[bi]:
+                    continue
+                seq = input_ids[bi, self._start_len :].tolist()
+                if any(tid in self._eos_ids for tid in seq):
+                    self._done[bi] = True
+                    continue
+                txt = self._tok.decode(seq, skip_special_tokens=True)
+                if "def " in txt and txt.count("```") >= 2:
+                    self._done[bi] = True
+                else:
+                    all_done = False
+            return all_done
+
     use_stop_strings = bool(stop_strings)
     try:
         with torch.inference_mode():
@@ -196,6 +231,10 @@ def _batch_generate(
                     if temperature > 0.0:
                         gen_kwargs["temperature"] = temperature
                         gen_kwargs["top_p"] = top_p
+                    if stop_on_code_fence:
+                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList(
+                            [_CodeFenceBatchStop(tokenizer, p_len, eos_set)]
+                        )
                     if use_stop_strings and stop_strings:
                         gen_kwargs["stop_strings"] = stop_strings
                         gen_kwargs["tokenizer"] = tokenizer
@@ -293,6 +332,7 @@ def _compute_token_logprobs(
     completion_id_lists: Sequence[Sequence[int]] | None = None,
     requires_grad: bool = False,
     chunk_tokens: int = 128,
+    compute_entropy: bool = True,
 ) -> tuple[Any, Any, float]:
     """Memory-efficient chunked per-token log-probs, completion mask, and token entropy.
 
@@ -383,13 +423,14 @@ def _compute_token_logprobs(
                 lp_chunk = _chunk_neg_ce(logits_slice, target_slice)
             lp_chunks.append(lp_chunk)
 
-            with torch.no_grad():
-                m_sum = mask_slice.sum()
-                if float(m_sum.item()) > 0.0:
-                    lp_full = F.log_softmax(logits_slice.float(), dim=-1)
-                    ent_chunk = -(lp_full.exp() * lp_full).sum(dim=-1)
-                    ent_sum = ent_sum + (ent_chunk * mask_slice).sum()
-                    ent_toks = ent_toks + m_sum
+            if compute_entropy:
+                with torch.no_grad():
+                    m_sum = mask_slice.sum()
+                    if float(m_sum.item()) > 0.0:
+                        lp_full = F.log_softmax(logits_slice.float(), dim=-1)
+                        ent_chunk = -(lp_full.exp() * lp_full).sum(dim=-1)
+                        ent_sum = ent_sum + (ent_chunk * mask_slice).sum()
+                        ent_toks = ent_toks + m_sum
 
         tok_lp = torch.cat(lp_chunks, dim=1)
         mean_ent = float((ent_sum / ent_toks.clamp(min=1.0)).item())
@@ -704,7 +745,7 @@ def _eval_z3spec_checkpoint(
             temperature=0.7,
             top_p=0.95,
             batch_size=gen_batch_size,
-            stop_strings=["</answer>"],
+            stop_on_code_fence=True,
         )
         grouped = [outs[i * n_syn_samples : (i + 1) * n_syn_samples] for i in range(len(specs))]
         return evaluate_z3spec_synthesis_completions(specs, grouped, ks=(1, 4, 16, 32))
@@ -1172,7 +1213,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    # Hardware-native bf16 check: sm_80+ ONLY (Ampere A100, Ada L4, Hopper H100, Blackwell G4).
+    # PyTorch 2.x returns is_bf16_supported()==True on Turing T4 (sm_75) via slow software emulation!
+    use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
     if arm != "base_eval" and (not use_lora) and (not use_bf16):
         if cfg.get("allow_t4_lora_fallback", False):
             print(
@@ -1680,8 +1723,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Unknown arm: {arm}")
 
         # Rollout G completions per prompt returning exact raw token IDs (zero EOS stripping / zero BPE drift)
+        t_gen0 = time.perf_counter()
         prompts_rep = [p for _, p, _ in batch_items for _ in range(group_size)]
         rollout_stops = ["</answer>"] if all(tt in ("ref", "exec", "pr_ref") for tt, _, _ in batch_items) else None
+        rollout_code_fence = all(tt in ("syn", "pr_syn") for tt, _, _ in batch_items)
         completions, comp_lens, prompt_ids_rep, comp_ids_rep = _batch_generate(
             model,
             tokenizer,
@@ -1691,7 +1736,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             top_p=0.95,
             batch_size=gen_bs,
             stop_strings=rollout_stops,
+            stop_on_code_fence=rollout_code_fence,
         )
+        gen_sec = round(time.perf_counter() - t_gen0, 2)
+        t_ver0 = time.perf_counter()
 
         # Deterministic binary {0, 1} verification (parallelized with 8 workers for PyRefute-600 sandbox!)
         rewards: list[float] = []
@@ -1751,6 +1799,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             advantages.extend(compute_dr_grpo_advantages(gr).tolist())
         p_pos_list = compute_group_p_pos(rewards, group_size).tolist()
 
+        ver_sec = round(time.perf_counter() - t_ver0, 2)
+        t_trn0 = time.perf_counter()
+        log_this_step = (step in (1, 2, 5)) or (step % 10 == 0) or (step in eval_steps)
+
         # Policy update over VRAM-scaled micro-batches (exact length-unbiased normalization)
         model.train()
         optimizer.zero_grad()
@@ -1788,8 +1840,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 prompt_id_lists=p_ids_mb,
                 completion_id_lists=c_ids_mb,
                 requires_grad=True,
+                compute_entropy=log_this_step,
             )
-            entropies.append(ent)
+            if log_this_step:
+                entropies.append(ent)
             if arm == "nopo":
                 lp_ref, _ = _compute_ref_logprobs(
                     model,
@@ -1835,8 +1889,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             optimizer.step()
         completed_steps = step
 
+        trn_sec = round(time.perf_counter() - t_trn0, 2)
         step_sec = round(time.perf_counter() - ts, 2)
-        if step % 10 == 0 or step == 1 or step in eval_steps:
+        if log_this_step:
             log_row = {
                 "step": step,
                 "mean_reward": round(float(np.mean(rewards)), 4),
@@ -1848,12 +1903,17 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 "p95_comp_tokens": round(float(np.percentile(comp_lens, 95)), 1),
                 "z3_fallback_rate": round(n_syn_fallbacks / max(n_syn_checks, 1), 4),
                 "step_seconds": step_sec,
+                "gen_seconds": gen_sec,
+                "verify_seconds": ver_sec,
+                "train_seconds": trn_sec,
             }
             step_logs.append(log_row)
             print(
                 f"[popper] {run_id} step {step}/{steps}: r={log_row['mean_reward']:.3f} "
                 f"zvar={log_row['zero_var_group_frac']:.2f} H={log_row['token_entropy']:.3f} "
-                f"gnorm={log_row['grad_norm']:.3f} ({step_sec}s)"
+                f"tok={log_row['mean_comp_tokens']:.0f}/{log_row['p95_comp_tokens']:.0f} "
+                f"gnorm={log_row['grad_norm']:.3f} ({step_sec}s: gen={gen_sec}s ver={ver_sec}s trn={trn_sec}s)",
+                flush=True,
             )
 
         # P0-G5 Fast Mid-60 Intermediate Trajectory Envelope Checkpoint Evaluation (~60s each!)

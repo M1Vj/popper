@@ -100,7 +100,7 @@ _vram_gb = (
     if torch.cuda.is_available()
     else 0.0
 )
-_use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+_use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
 _is_fast_gpu = _vram_gb >= 36.0  # A100 / H100 / G4 (high bandwidth!)
 _is_l4_or_better = _vram_gb >= 22.0 and _use_bf16
 print(
@@ -160,8 +160,9 @@ def _is_compatible(job: dict) -> bool:
         return False
     if "Qwen3-4B" in model_id and _vram_gb < 22.0:
         return False
-    # Reserve 100-step 3B RLVR for L4/A100/G4/H100; allow 3B falsify_sft on T4
-    if (not _is_l4_or_better) and ("SmolLM3" in model_id) and arm != "falsify_sft":
+    # Reserve 100-step 3B/4B RLVR for A100/G4/H100 (on L4 3B takes ~135s/step -> only ~9 steps in 21m!);
+    # allow 3B base_eval on L4+ and 3B falsify_sft on T4/L4+.
+    if (not _is_fast_gpu) and ("SmolLM3" in model_id or "Qwen3-4B" in model_id) and arm not in ("base_eval", "falsify_sft"):
         return False
     return True
 
@@ -300,12 +301,29 @@ def _is_t4_compatible_host(job: dict[str, Any]) -> bool:
     return True
 
 
+def _is_manifest_complete(job: dict[str, Any]) -> bool:
+    """Return True only if verified manifest exists and reached >= 80% of target steps."""
+    mp = MANIFEST_DIR / _manifest_filename_for_job(job)
+    if not mp.is_file():
+        return False
+    arm = job.get("arm", "")
+    if arm in ("phase0_calibration", "base_eval", "falsify_sft"):
+        return True
+    target_steps = int(job.get("steps", 100))
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        done = int(data.get("completed_steps", target_steps))
+        return done >= int(0.8 * target_steps)
+    except Exception:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="POPPER v2.1 GPU-Aware Atomic Mega-Burst Runner")
     parser.add_argument("--worker-name", required=True, help="Short worker identifier (e.g. wA-b1s42).")
     parser.add_argument("--gpu", default="L4", choices=["H100", "G4", "A100", "L4", "T4"])
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
-    parser.add_argument("--max-completion-tokens", type=int, default=384)
+    parser.add_argument("--max-completion-tokens", type=int, default=320)
     parser.add_argument("--max-rounds", type=int, default=40)
     parser.add_argument("--burst-limit-sec", type=int, default=2160)
     parser.add_argument(
@@ -331,7 +349,7 @@ def main() -> int:
         pending = [
             job_map[rid]
             for rid in args.queue
-            if not (MANIFEST_DIR / _manifest_filename_for_job(job_map[rid])).is_file()
+            if not _is_manifest_complete(job_map[rid])
         ]
         if not pending:
             print(f"[{args.worker_name}] ALL {len(args.queue)} jobs completed! Exiting cleanly.", flush=True)
@@ -345,6 +363,7 @@ def main() -> int:
             print(f"[{args.worker_name}] All T4-compatible jobs done; upgrading GPU floor to L4.", flush=True)
 
         round_num += 1
+        round_t0 = time.time()
         owned_names = {_manifest_filename_for_job(j) for j in pending}
         existing_before = {p.name for p in MANIFEST_DIR.glob("*.json")}
         digest = hashlib.sha1(f"{args.worker_name}-{round_num}-{pending[0]['run_id']}".encode("utf-8")).hexdigest()[:6]
@@ -421,7 +440,7 @@ def main() -> int:
                 [
                     p
                     for p in MANIFEST_DIR.glob("*.json")
-                    if p.name in owned_names and p.name not in existing_before
+                    if p.name in owned_names and (p.name not in existing_before or p.stat().st_mtime > round_t0)
                 ],
                 key=lambda p: p.name,
             )
