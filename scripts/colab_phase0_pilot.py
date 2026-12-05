@@ -70,71 +70,22 @@ def _batch_generate_sdpa(
     stop_strings: list[str] | None = None,
     extra_eos_token_ids: list[int] | None = None,
 ) -> tuple[list[str], list[int], float]:
-    import torch
+    from popper.rl.colab_runner import _batch_generate as runner_batch_generate
 
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
-
-    raw_eos = tokenizer.eos_token_id
-    if isinstance(raw_eos, (list, tuple, set)):
-        eos_set = {int(x) for x in raw_eos if x is not None}
-    elif raw_eos is not None:
-        eos_set = {int(raw_eos)}
-    else:
-        eos_set = set()
-    if extra_eos_token_ids:
-        eos_set.update(int(x) for x in extra_eos_token_ids if x is not None)
-    gen_eos_arg: int | list[int] | None = sorted(eos_set) if len(eos_set) > 1 else (next(iter(eos_set)) if eos_set else None)
-
-    outputs_text: list[str] = []
-    gen_lens: list[int] = []
     t0 = time.perf_counter()
-    model.eval()
-    use_stop_strings = bool(stop_strings)
-    with torch.inference_mode():
-        for i in range(0, len(prompts), batch_size):
-            chunk = prompts[i : i + batch_size]
-            enc = tokenizer(chunk, return_tensors="pt", padding=True, truncation=True, max_length=1536).to(
-                model.device
-            )
-            prompt_len = enc["input_ids"].shape[1]
-            do_sample = temperature > 0.0
-            gen_kwargs: dict[str, Any] = {
-                "max_new_tokens": max_new_tokens,
-                "do_sample": do_sample,
-                "pad_token_id": tokenizer.pad_token_id,
-                "eos_token_id": gen_eos_arg,
-                "use_cache": True,
-            }
-            if do_sample:
-                gen_kwargs["temperature"] = temperature
-                gen_kwargs["top_p"] = top_p
-            if use_stop_strings and stop_strings:
-                gen_kwargs["stop_strings"] = stop_strings
-                gen_kwargs["tokenizer"] = tokenizer
-            try:
-                out = model.generate(**enc, **gen_kwargs)
-            except TypeError:
-                gen_kwargs.pop("stop_strings", None)
-                gen_kwargs.pop("tokenizer", None)
-                use_stop_strings = False
-                out = model.generate(**enc, **gen_kwargs)
-            new_tokens = out[:, prompt_len:]
-            for row in new_tokens:
-                row_list = row.tolist()
-                end = len(row_list)
-                for pos, tid in enumerate(row_list):
-                    if tid in eos_set:
-                        end = pos + 1
-                        break
-                else:
-                    while end > 0 and row_list[end - 1] == tokenizer.pad_token_id:
-                        end -= 1
-                gen_lens.append(end)
-                outputs_text.append(tokenizer.decode(row_list[:end], skip_special_tokens=True))
+    texts, lens, _, _ = runner_batch_generate(
+        model,
+        tokenizer,
+        prompts,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        batch_size=batch_size,
+        stop_strings=stop_strings,
+        extra_eos_token_ids=extra_eos_token_ids,
+    )
     elapsed = time.perf_counter() - t0
-    return outputs_text, gen_lens, elapsed
+    return texts, lens, elapsed
 
 
 def _build_pyrefute_600(out_path: Path) -> dict[str, Any]:

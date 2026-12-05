@@ -17,6 +17,7 @@ from popper.rl.colab_runner import (
     _compute_token_logprobs,
     _select_stratified_indices,
     _select_stratified_mid60_indices,
+    _trim_ids_to_tag,
 )
 from popper.rl.dr_grpo import (
     compute_dr_grpo_advantages,
@@ -420,3 +421,14 @@ def test_prefill_code_extraction_closing_fence_and_strat100() -> None:
     for i in idx100:
         counts[specs[i].family] = counts.get(specs[i].family, 0) + 1
     assert all(v == 20 for v in counts.values()) and len(counts) == 5
+
+    # 7. _trim_ids_to_tag trims exact on-policy token prefix cleanly right after </answer>
+    class _SeqTok:
+        vocab = ["Reasoning ", "step.", "\n", "<answer>", '{"a": 1}', "</answer>", " extra", " chatter"]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return "".join(self.vocab[i] for i in ids)
+
+    trimmed_ids, trimmed_txt = _trim_ids_to_tag(_SeqTok(), [0, 1, 2, 3, 4, 5, 6, 7], "</answer>")
+    assert trimmed_ids == [0, 1, 2, 3, 4, 5]
+    assert trimmed_txt.endswith("</answer>")

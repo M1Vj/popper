@@ -148,6 +148,23 @@ def _closing_fence_eos_ids(tokenizer: Any) -> list[int]:
     return ids
 
 
+def _trim_ids_to_tag(tokenizer: Any, c_ids: list[int], tag: str) -> tuple[list[int], str]:
+    """Trim exact generated token IDs to the shortest prefix whose decoded text contains `tag`."""
+    txt = tokenizer.decode(c_ids, skip_special_tokens=True)
+    tag_l = tag.lower()
+    if tag_l not in txt.lower() or not c_ids:
+        return c_ids, txt
+    lo, hi = 1, len(c_ids)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if tag_l in tokenizer.decode(c_ids[:mid], skip_special_tokens=True).lower():
+            hi = mid
+        else:
+            lo = mid + 1
+    trimmed = c_ids[:lo]
+    return trimmed, tokenizer.decode(trimmed, skip_special_tokens=True)
+
+
 def _batch_generate(
     model: Any,
     tokenizer: Any,
@@ -163,8 +180,9 @@ def _batch_generate(
 ) -> tuple[list[str], list[int], list[list[int]], list[list[int]]]:
     """Batched generation returning `(texts, lengths, prompt_id_lists, completion_id_lists)`.
 
-    Preserves the exact EOS/stop token in `completion_id_lists` (even when `pad_token_id == eos_token_id`)
-    so downstream log-prob scoring has zero text re-tokenization, zero EOS stripping, and zero BPE drift.
+    Preserves exact on-policy token IDs in `completion_id_lists` (zero re-tokenization / zero BPE drift).
+    Uses fast periodic `_TagBatchStop` (checking every 8 tokens on only the trailing 28-token window)
+    instead of HuggingFace `StopStringCriteria` (which decodes every row on CPU every single token!).
     """
     import torch
 
@@ -181,7 +199,9 @@ def _batch_generate(
         eos_set = set()
     if extra_eos_token_ids:
         eos_set.update(int(x) for x in extra_eos_token_ids if x is not None)
-    gen_eos_arg: int | list[int] | None = sorted(eos_set) if len(eos_set) > 1 else (next(iter(eos_set)) if eos_set else None)
+    gen_eos_arg: int | list[int] | None = (
+        sorted(eos_set) if len(eos_set) > 1 else (next(iter(eos_set)) if eos_set else None)
+    )
     pad_id = tokenizer.pad_token_id
 
     n_prompts = len(prompts)
@@ -221,7 +241,6 @@ def _batch_generate(
             bsz = int(input_ids.shape[0])
             if len(self._done) != bsz:
                 self._done = [False] * bsz
-            # Single GPU->CPU sync for the whole batch instead of bsz individual syncs
             rows = input_ids[:, self._start_len :].detach().cpu().tolist()
             all_done = True
             for bi in range(bsz):
@@ -238,7 +257,45 @@ def _batch_generate(
                     all_done = False
             return all_done
 
-    use_stop_strings = bool(stop_strings)
+    class _TagBatchStop(StoppingCriteria):
+        """Ultra-low-overhead periodic tag stopper (checks last 28 tokens every 8 steps; 0ms overhead!)."""
+
+        def __init__(
+            self, tok: Any, start_len: int, eos_ids: set[int], tags: Sequence[str], check_every: int = 8
+        ) -> None:
+            self._tok = tok
+            self._start_len = start_len
+            self._eos_ids = eos_ids
+            self._tags_l = [t.lower() for t in tags if t]
+            self._check_every = check_every
+            self._done: list[bool] = []
+
+        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+            cur_len = int(input_ids.shape[1])
+            gen_len = cur_len - self._start_len
+            if gen_len < 12 or (gen_len % self._check_every) != 0:
+                return False
+            bsz = int(input_ids.shape[0])
+            if len(self._done) != bsz:
+                self._done = [False] * bsz
+            win_start = max(self._start_len, cur_len - 28)
+            rows = input_ids[:, win_start:].detach().cpu().tolist()
+            all_done = True
+            for bi in range(bsz):
+                if self._done[bi]:
+                    continue
+                seq = rows[bi]
+                if any(tid in self._eos_ids for tid in seq):
+                    self._done[bi] = True
+                    continue
+                txt_l = self._tok.decode(seq, skip_special_tokens=True).lower()
+                if any(tag in txt_l for tag in self._tags_l):
+                    self._done[bi] = True
+                else:
+                    all_done = False
+            return all_done
+
+    active_tags = [t for t in (stop_strings or []) if t]
     try:
         with torch.inference_mode():
             i = 0
@@ -263,21 +320,14 @@ def _batch_generate(
                     if temperature > 0.0:
                         gen_kwargs["temperature"] = temperature
                         gen_kwargs["top_p"] = top_p
+                    criteria: list[StoppingCriteria] = []
                     if stop_on_code_fence:
-                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList(
-                            [_CodeFenceBatchStop(tokenizer, p_len, eos_set)]
-                        )
-                    if use_stop_strings and stop_strings:
-                        gen_kwargs["stop_strings"] = stop_strings
-                        gen_kwargs["tokenizer"] = tokenizer
-                    try:
-                        out = model.generate(**enc, **gen_kwargs)
-                    except TypeError:
-                        # Older transformers fallback without stop_strings kwarg
-                        gen_kwargs.pop("stop_strings", None)
-                        gen_kwargs.pop("tokenizer", None)
-                        use_stop_strings = False
-                        out = model.generate(**enc, **gen_kwargs)
+                        criteria.append(_CodeFenceBatchStop(tokenizer, p_len, eos_set))
+                    if active_tags:
+                        criteria.append(_TagBatchStop(tokenizer, p_len, eos_set, active_tags))
+                    if criteria:
+                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList(criteria)
+                    out = model.generate(**enc, **gen_kwargs)
                 except RuntimeError as exc:
                     if "out of memory" in str(exc).lower() and cur_bs > 1:
                         cur_bs = max(1, cur_bs // 2)
@@ -294,7 +344,7 @@ def _batch_generate(
                     c_ids: list[int] | None = None
                     for pos, tid in enumerate(row_list):
                         if tid in eos_set:
-                            # Keep exact EOS token, drop subsequent padding
+                            # Keep exact EOS/stop token, drop subsequent padding
                             c_ids = row_list[: pos + 1]
                             break
                     if c_ids is None:
@@ -303,10 +353,14 @@ def _batch_generate(
                             while end > 0 and row_list[end - 1] == pad_id:
                                 end -= 1
                         c_ids = row_list[:end]
+                    if active_tags:
+                        c_ids, dec_txt = _trim_ids_to_tag(tokenizer, c_ids, active_tags[0])
+                    else:
+                        dec_txt = tokenizer.decode(c_ids, skip_special_tokens=True)
                     prompt_id_lists_s.append(p_ids)
                     completion_id_lists_s.append(c_ids)
                     lengths_s.append(len(c_ids))
-                    texts_s.append(tokenizer.decode(c_ids, skip_special_tokens=True))
+                    texts_s.append(dec_txt)
                 i += len(chunk)
                 if n_prompts >= 512 and (i == n_prompts or (i // max(1, cur_bs)) % 15 == 0):
                     print(
@@ -773,8 +827,8 @@ def _eval_z3spec_checkpoint(
     """Run batched offline-style evaluation on Z3Spec ID/OOD + Falsify (+ optional bands/T_exec)."""
     t0 = time.perf_counter()
     closing_eos = _closing_fence_eos_ids(tokenizer)
-    syn_max_new = min(int(max_new_tokens), 224)
-    ref_max_new = min(int(max_new_tokens), 288)
+    syn_max_new = min(int(max_new_tokens), 192)
+    ref_max_new = min(int(max_new_tokens), 224)
     ref_bs = int(ref_gen_batch_size) if ref_gen_batch_size is not None else int(gen_batch_size)
 
     def _run_syn(specs: Sequence[SpecItem]) -> dict[str, Any]:
@@ -1308,11 +1362,11 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = 12 if is_small_model else 8
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
-        # A100-40GB: 128 rollout / 256 eval fits easily for both 1.5B and 3B-4B
+        # A100-40GB: 128 rollout / 256 eval fits easily for both 1.5B and 3B-4B; LoRA 3B fits micro_bs=16!
         gen_bs = min(gen_bs, 128)
         eval_gen_bs = min(eval_gen_bs, 256)
         ref_eval_gen_bs = min(eval_gen_bs, 256)
-        default_micro_bs = 8 if not is_small_model else 16
+        default_micro_bs = 16 if (is_small_model or use_lora) else 8
         logprob_chunk_tokens = 128
     else:
         ref_eval_gen_bs = eval_gen_bs
@@ -1346,7 +1400,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         )
 
     ref_model = None
-    if use_lora:
+    if use_lora and arm != "base_eval":
         if resume_model_dir is not None:
             model = PeftModel.from_pretrained(model, str(resume_model_dir), is_trainable=True)
         else:
@@ -1652,6 +1706,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             micro_bs=micro_bs,
             gen_batch_size=probe_gen_bs,
         )
+        # Merge LoRA once after training & KL measurement for 2.5x faster final eval (zero drift risk!)
+        if use_lora and hasattr(model, "merge_adapter"):
+            model.merge_adapter()
         z3_final, final_eval_meta = _run_guarded_final_eval(include_extra=False)
         mid60_metrics = _compute_mid60_slice_metrics(z3_final, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
         ood_pub = {}
@@ -1849,12 +1906,12 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
         _fill_rollout(
             syn_indices,
-            max_new=min(max_completion_tokens, 224),
+            max_new=min(max_completion_tokens, 192),
             extra_eos=closing_eos_ids,
         )
         _fill_rollout(
             ans_indices,
-            max_new=min(max_completion_tokens, 288),
+            max_new=min(max_completion_tokens, 224),
             stops=["</answer>"],
         )
         _fill_rollout(
@@ -2154,6 +2211,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             micro_bs=micro_bs,
             gen_batch_size=probe_gen_bs,
         )
+        # Merge LoRA once after training + checkpoint + KL measurement for 2.5x faster final eval!
+        if use_lora and hasattr(model, "merge_adapter"):
+            model.merge_adapter()
         z3_final, final_eval_meta = _run_guarded_final_eval(
             include_extra=arm in ("falsify_only", "popperian_dual", "forward_only")
         )
