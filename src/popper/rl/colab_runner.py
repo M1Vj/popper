@@ -1613,45 +1613,58 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         on_policy_harvested = 0
         prompts_attempted = 0
 
-        chunk_prompts = 100
-        for start in range(0, len(shuffled_muts), chunk_prompts):
-            if len(sft_pairs) >= target_traces:
-                break
-            if guard.remaining_sec < 720.0:
-                print(f"[popper] Falsify-SFT harvesting stopped early by wall guard ({guard.remaining_sec:.0f}s left)")
-                break
-            mut_chunk = shuffled_muts[start : start + chunk_prompts]
-            prompt_chunk = [
-                format_chat_prompt(tokenizer, build_falsify_prompt(train_spec_map[m.spec_id], m.mutant_code), model_id)
-                for m in mut_chunk
-            ]
-            rep_prompts = [p for p in prompt_chunk for _ in range(n_reject_samples)]
-            cands, _, _, _ = _batch_generate(
-                model, tokenizer, rep_prompts, max_new_tokens=320, temperature=0.8, batch_size=gen_bs
-            )
-            for local_idx, (m, prompt_txt) in enumerate(zip(mut_chunk, prompt_chunk)):
-                prompts_attempted += 1
-                spec = train_spec_map[m.spec_id]
-                passing_traces: list[str] = []
-                for k in range(n_reject_samples):
-                    cand_txt = cands[local_idx * n_reject_samples + k]
-                    if verify_witness(spec, m.mutant_code, cand_txt)[0]:
-                        passing_traces.append(cand_txt)
-                if passing_traces:
-                    # Keep clean CoT trace (prefer explicit <answer>...</answer> with concise reasoning)
-                    clean_cot = [
-                        t
-                        for t in passing_traces
-                        if "<answer>" in t.lower() and "</answer>" in t.lower() and len(t.strip()) >= 24
-                    ]
-                    chosen_pool = clean_cot if clean_cot else passing_traces
-                    best_trace = min(chosen_pool, key=len)
-                    sft_pairs.append((prompt_txt, best_trace))
-                    on_policy_harvested += 1
-                    if len(sft_pairs) >= target_traces:
-                        break
-                else:
-                    uncovered_muts.append((m, prompt_txt))
+        chunk_prompts = 50
+        harvest_ctx = model.disable_adapter() if use_lora else contextlib.nullcontext()
+        with harvest_ctx:
+            for start in range(0, len(shuffled_muts), chunk_prompts):
+                if len(sft_pairs) >= target_traces:
+                    break
+                if guard.remaining_sec < (eval_reserve_sec + 300.0):
+                    print(
+                        f"[popper] Falsify-SFT harvesting stopped early by wall guard ({guard.remaining_sec:.0f}s left)",
+                        flush=True,
+                    )
+                    break
+                mut_chunk = shuffled_muts[start : start + chunk_prompts]
+                prompt_chunk = [
+                    format_chat_prompt(
+                        tokenizer, build_falsify_prompt(train_spec_map[m.spec_id], m.mutant_code), model_id
+                    )
+                    for m in mut_chunk
+                ]
+                rep_prompts = [p for p in prompt_chunk for _ in range(n_reject_samples)]
+                cands, _, _, _ = _batch_generate(
+                    model,
+                    tokenizer,
+                    rep_prompts,
+                    max_new_tokens=min(max_completion_tokens, 224),
+                    temperature=0.8,
+                    batch_size=ref_eval_gen_bs,
+                    stop_strings=["</answer>"],
+                )
+                for local_idx, (m, prompt_txt) in enumerate(zip(mut_chunk, prompt_chunk)):
+                    prompts_attempted += 1
+                    spec = train_spec_map[m.spec_id]
+                    passing_traces: list[str] = []
+                    for k in range(n_reject_samples):
+                        cand_txt = cands[local_idx * n_reject_samples + k]
+                        if verify_witness(spec, m.mutant_code, cand_txt)[0]:
+                            passing_traces.append(cand_txt)
+                    if passing_traces:
+                        # Keep clean CoT trace (prefer explicit <answer>...</answer> with concise reasoning)
+                        clean_cot = [
+                            t
+                            for t in passing_traces
+                            if "<answer>" in t.lower() and "</answer>" in t.lower() and len(t.strip()) >= 24
+                        ]
+                        chosen_pool = clean_cot if clean_cot else passing_traces
+                        best_trace = min(chosen_pool, key=len)
+                        sft_pairs.append((prompt_txt, best_trace))
+                        on_policy_harvested += 1
+                        if len(sft_pairs) >= target_traces:
+                            break
+                    else:
+                        uncovered_muts.append((m, prompt_txt))
 
         # Top up with clean CoT verified fallback traces only if on-policy harvest < target_traces
         for m, prompt_txt in uncovered_muts:
@@ -1679,8 +1692,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         )
         epochs = int(cfg.get("epochs", 3))
         for ep in range(epochs):
-            if guard.should_stop(reserve_sec=480.0):
-                print(f"[popper] Falsify-SFT stopped before epoch {ep+1} by wall guard")
+            if guard.should_stop(reserve_sec=eval_reserve_sec):
+                print(f"[popper] Falsify-SFT stopped before epoch {ep+1} by wall guard", flush=True)
                 break
             rng_sft.shuffle(sft_pairs)
             ep_losses = []
@@ -1719,21 +1732,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             model.merge_adapter()
         z3_final, final_eval_meta = _run_guarded_final_eval(include_extra=False)
         mid60_metrics = _compute_mid60_slice_metrics(z3_final, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
-        ood_pub = {}
-        if run_public_ood and guard.remaining_sec >= 240.0:
-            ood_pub = _eval_public_ood_benchmarks(
-                model,
-                tokenizer,
-                model_id,
-                gen_batch_size=max(16, eval_gen_bs // 2),
-                n_code_samples=8,
-                n_crux_items=200,
-                pyrefute_path=pyrefute_path,
-                guard=guard,
-            )
-        elif run_public_ood:
-            ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
         trajectory["100"] = {"step": 100, "kl_from_base": round(kl_final, 5), **mid60_metrics, **z3_final}
+        out_path = MANIFEST_DIR / f"{run_id}.json"
+        # Save pre-OOD atomic manifest so trained Z3Spec + KL are never lost!
         manifest = {
             "run_id": run_id,
             "git_sha": git_sha,
@@ -1754,7 +1755,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 "step_logs": step_logs,
                 "trajectory": trajectory,
                 "final_z3": z3_final,
-                "public_ood": ood_pub,
+                "public_ood": {"status": "pending"},
             },
             "per_item_outcomes": {
                 "z3_id_syn_counts": z3_final["z3_id_syn"]["counts_correct"],
@@ -1762,9 +1763,26 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 "z3_id_ref_narrow_counts": z3_final["z3_id_ref_narrow"]["counts_correct"],
             },
         }
-        out_path = MANIFEST_DIR / f"{run_id}.json"
+        write_verified_manifest(out_path, manifest)
+
+        ood_pub = {}
+        if run_public_ood and guard.remaining_sec >= 240.0:
+            ood_pub = _eval_public_ood_benchmarks(
+                model,
+                tokenizer,
+                model_id,
+                gen_batch_size=max(16, eval_gen_bs // 2),
+                n_code_samples=8,
+                n_crux_items=200,
+                pyrefute_path=pyrefute_path,
+                guard=guard,
+            )
+        elif run_public_ood:
+            ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
+        manifest["wall_seconds"] = round(time.monotonic() - t_start, 2)
+        manifest["metrics"]["public_ood"] = ood_pub
         digest = write_verified_manifest(out_path, manifest)
-        print(f"[popper] Completed falsify_sft {run_id} sha256={digest[:16]}")
+        print(f"[popper] Completed falsify_sft {run_id} sha256={digest[:16]}", flush=True)
         del model, ref_model, optimizer
         gc.collect()
         if torch.cuda.is_available():
