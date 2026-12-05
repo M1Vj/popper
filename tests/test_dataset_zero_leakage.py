@@ -120,6 +120,52 @@ def test_frozen_hypothesis_64_vectors_and_pyrefute_grading() -> None:
     assert verify_pyrefute_witness(task, crash_mutant, [5, 5])
 
 
+def test_pyrefute_strict_bool_vs_int_equality() -> None:
+    """P2-6: PyRefute synthesis & witness graders MUST distinguish True/False from 1/0."""
+    ref_code = "def is_pos(x):\n    return x > 0\n"
+    int_bug_code = "def is_pos(x):\n    return 1 if x > 0 else 0\n"
+    inputs = [[-2], [-1], [0], [1], [2]]
+    outputs = [False, False, False, True, True]
+    task = PyRefuteTask(
+        task_id="pyrefute_bool_strict_0",
+        source="mbpp_disjoint",
+        split="test",
+        entry_point="is_pos",
+        prompt="Return True if x > 0 else False",
+        reference_code=ref_code,
+        ast_hash=normalized_ast_hash(ref_code),
+        frozen_inputs=inputs,
+        frozen_outputs=outputs,
+        mutant_code=int_bug_code,
+    )
+    ok_ref, err_ref = verify_pyrefute_synthesis(task, ref_code)
+    assert ok_ref and err_ref is None
+    ok_int, err_int = verify_pyrefute_synthesis(task, int_bug_code)
+    assert not ok_int and err_int == "WrongAnswer"
+    # Witness must detect bool-vs-int mismatch (True != 1 and False != 0)
+    assert verify_pyrefute_witness(task, int_bug_code, [1])
+    assert verify_pyrefute_witness(task, int_bug_code, [0])
+
+    # Nested list containing bool vs int must also be distinguished
+    ref_list = "def flags(x):\n    return [x > 0, x == 0]\n"
+    int_list = "def flags(x):\n    return [1 if x > 0 else 0, 1 if x == 0 else 0]\n"
+    task_list = PyRefuteTask(
+        task_id="pyrefute_bool_strict_1",
+        source="mbpp_disjoint",
+        split="test",
+        entry_point="flags",
+        prompt="Return [x > 0, x == 0]",
+        reference_code=ref_list,
+        ast_hash=normalized_ast_hash(ref_list),
+        frozen_inputs=[[0], [1]],
+        frozen_outputs=[[False, True], [True, False]],
+        mutant_code=int_list,
+    )
+    ok_l, err_l = verify_pyrefute_synthesis(task_list, int_list)
+    assert not ok_l and err_l == "WrongAnswer"
+    assert verify_pyrefute_witness(task_list, int_list, [1])
+
+
 def test_precomputed_bundles_integrity() -> None:
     """Verify precomputed Z3Spec-1000 and PyRefute-600 bundles are complete and leak-free."""
     import json
@@ -156,12 +202,25 @@ def test_precomputed_bundles_integrity() -> None:
                     assert audit["blind_shallow_zero_hit_rate"] < 0.05, f"{mut_k}/{band}: {audit}"
                     assert audit["blind_const_heuristic_hit_rate"] < 0.05, f"{mut_k}/{band}: {audit}"
     if pr_file.is_file():
+        import re
+
         pr_txt = pr_file.read_text(encoding="utf-8")
         assert check_manifest_privacy(pr_txt) == []
         pr_tasks = load_pyrefute_dataset(pr_file)
-        assert len(pr_tasks) >= 400
-        assert sum(1 for t in pr_tasks if t.split == "test") >= 120
-        assert sum(1 for t in pr_tasks if t.mutant_code is not None) >= 180
-        assert any(t.source == "leetcode" for t in pr_tasks)
-        assert any(t.source == "mbpp_disjoint" for t in pr_tasks)
+        assert len(pr_tasks) == 483
+        assert sum(1 for t in pr_tasks if t.split == "train") == 340
+        assert sum(1 for t in pr_tasks if t.split == "test") == 143
+        assert sum(1 for t in pr_tasks if t.source == "mbpp_disjoint") == 222
+        assert sum(1 for t in pr_tasks if t.source == "leetcode") == 261
+        assert sum(1 for t in pr_tasks if t.mutant_code is not None) == 318
+        # Strict 0 train<->test and 0 intra-split AST-hash and normalized-prompt duplicates
+        assert len({t.ast_hash for t in pr_tasks}) == len(pr_tasks)
+        train_h = {t.ast_hash for t in pr_tasks if t.split == "train"}
+        test_h = {t.ast_hash for t in pr_tasks if t.split == "test"}
+        assert train_h.isdisjoint(test_h)
+        norm_prompts = [re.sub(r"\s+", " ", t.prompt.strip().lower()) for t in pr_tasks]
+        assert len(set(norm_prompts)) == len(pr_tasks)
+        train_p = {re.sub(r"\s+", " ", t.prompt.strip().lower()) for t in pr_tasks if t.split == "train"}
+        test_p = {re.sub(r"\s+", " ", t.prompt.strip().lower()) for t in pr_tasks if t.split == "test"}
+        assert train_p.isdisjoint(test_p)
 

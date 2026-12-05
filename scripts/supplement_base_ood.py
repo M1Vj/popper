@@ -269,11 +269,13 @@ def run_supplement(
     from popper.rl.colab_runner import (
         _batch_generate,
         _eval_public_ood_benchmarks,
+        _seed_everything,
         _select_stratified_indices,
     )
     from popper.rl.dr_grpo import verify_joint_exec
     from popper.rl.prompts import build_exec_prompt, build_falsify_prompt, format_chat_prompt
 
+    _seed_everything(int(original.get("seed", 42)))
     t0 = time.monotonic()
     guard = WallClockGuard(limit_sec=float(wall_guard_sec))
 
@@ -458,6 +460,7 @@ def run_supplement(
             n_crux_items=n_crux_items,
             pyrefute_path=pyrefute_path if pyrefute_path.is_file() else None,
             guard=guard,
+            only_keys=missing["public_ood_missing_keys"],
         )
         existing_pub = updated["metrics"].get("public_ood")
         if not isinstance(existing_pub, dict):

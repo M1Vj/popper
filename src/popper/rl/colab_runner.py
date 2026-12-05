@@ -724,33 +724,81 @@ def _select_stratified_mid60_indices(specs: Sequence[SpecItem], per_family: int 
     return _select_stratified_indices(specs, per_family=per_family)
 
 
+def _select_nested_mid60_indices(
+    specs: Sequence[SpecItem], strat100_idx: Sequence[int], per_family: int = 12
+) -> list[int]:
+    """Select exact `per_family * 5` stratified indices strictly nested inside `strat100_idx`."""
+    sub_specs = [specs[i] for i in strat100_idx]
+    local_idx = _select_stratified_indices(sub_specs, per_family=per_family)
+    return [int(strat100_idx[j]) for j in local_idx]
+
+
 def _compute_mid60_slice_metrics(
     z3_full: dict[str, Any],
     id_mid_idx: Sequence[int],
     ood_mid_idx: Sequence[int],
     id_specs: Sequence[SpecItem],
     mut_narrow_id: Sequence[MutantItem],
+    *,
+    eval_id_indices: Sequence[int] | None = None,
+    eval_ood_indices: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Compute exact matching `mid60` slice metrics from a full evaluation for apples-to-apples curves."""
+    """Compute exact matching `mid60` slice metrics from a full/strat100/mid60 eval for apples-to-apples curves."""
     id_counts_full = z3_full["z3_id_syn"]["counts_correct"]
     ood_counts_full = z3_full["z3_ood_syn"]["counts_correct"]
-    ref_counts_full = z3_full["z3_id_ref_narrow"]["counts_correct"]
+    ref_sec = z3_full["z3_id_ref_narrow"]
+    ref_counts_full = ref_sec["counts_correct"]
     n_syn = int(z3_full["z3_id_syn"]["n_samples"])
-    n_ref = int(z3_full["z3_id_ref_narrow"]["n_samples"])
+    n_ref = int(ref_sec["n_samples"])
 
-    if len(id_counts_full) == len(id_specs):
-        id_counts_mid = [id_counts_full[i] for i in id_mid_idx if i < len(id_counts_full)]
+    id_eval_idx = (
+        list(eval_id_indices)
+        if eval_id_indices is not None
+        else (
+            list(z3_full["z3_id_syn"]["eval_indices"])
+            if isinstance(z3_full["z3_id_syn"].get("eval_indices"), Sequence)
+            else (list(range(len(id_specs))) if len(id_counts_full) == len(id_specs) else None)
+        )
+    )
+    if id_eval_idx is not None and len(id_eval_idx) == len(id_counts_full):
+        id_map = {int(orig_i): int(cnt) for orig_i, cnt in zip(id_eval_idx, id_counts_full)}
+        id_counts_mid = [id_map[int(i)] for i in id_mid_idx if int(i) in id_map]
     else:
         id_counts_mid = list(id_counts_full)
 
-    if len(ood_counts_full) >= max(ood_mid_idx, default=-1) + 1 and len(ood_counts_full) > len(ood_mid_idx):
-        ood_counts_mid = [ood_counts_full[i] for i in ood_mid_idx]
+    ood_eval_idx = (
+        list(eval_ood_indices)
+        if eval_ood_indices is not None
+        else (
+            list(z3_full["z3_ood_syn"]["eval_indices"])
+            if isinstance(z3_full["z3_ood_syn"].get("eval_indices"), Sequence)
+            else (
+                list(range(len(ood_counts_full)))
+                if (len(ood_counts_full) >= max(ood_mid_idx, default=-1) + 1 and len(ood_counts_full) > len(ood_mid_idx))
+                else None
+            )
+        )
+    )
+    if ood_eval_idx is not None and len(ood_eval_idx) == len(ood_counts_full):
+        ood_map = {int(orig_i): int(cnt) for orig_i, cnt in zip(ood_eval_idx, ood_counts_full)}
+        ood_counts_mid = [ood_map[int(i)] for i in ood_mid_idx if int(i) in ood_map]
     else:
         ood_counts_mid = list(ood_counts_full)
 
+    ref_eval_idx = ref_sec.get("eval_indices")
     id_mid_spec_ids = {id_specs[i].spec_id for i in id_mid_idx if i < len(id_specs)}
-    if len(ref_counts_full) == len(mut_narrow_id):
+    if isinstance(ref_eval_idx, Sequence) and len(ref_eval_idx) == len(ref_counts_full):
+        ref_map = {int(orig_i): int(cnt) for orig_i, cnt in zip(ref_eval_idx, ref_counts_full)}
+        ref_counts_mid = [ref_map[int(i)] for i in id_mid_idx if int(i) in ref_map]
+    elif len(ref_counts_full) == len(mut_narrow_id):
         ref_counts_mid = [c for m, c in zip(mut_narrow_id, ref_counts_full) if m.spec_id in id_mid_spec_ids]
+    elif id_eval_idx is not None:
+        eval_spec_ids = {id_specs[i].spec_id for i in id_eval_idx if i < len(id_specs)}
+        eval_muts = [m for m in mut_narrow_id if m.spec_id in eval_spec_ids]
+        if len(eval_muts) == len(ref_counts_full):
+            ref_counts_mid = [c for m, c in zip(eval_muts, ref_counts_full) if m.spec_id in id_mid_spec_ids]
+        else:
+            ref_counts_mid = list(ref_counts_full)
     else:
         ref_counts_mid = list(ref_counts_full)
 
@@ -846,6 +894,7 @@ def _eval_z3spec_checkpoint(
     include_extra_bands: dict[str, Sequence[MutantItem]] | None = None,
     include_joint_exec: bool = False,
     guard: WallClockGuard | None = None,
+    spec_index_by_id: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Run batched offline-style evaluation on Z3Spec ID/OOD + Falsify (+ optional bands/T_exec)."""
     t0 = time.perf_counter()
@@ -923,6 +972,11 @@ def _eval_z3spec_checkpoint(
             "pass_at_k": res_ref["pass_at_k"],
             "counts_correct": res_ref["counts_correct"],
             "n_samples": res_ref["n_samples"],
+            **(
+                {"eval_indices": [spec_index_by_id[m.spec_id] for m in id_muts_narrow if m.spec_id in spec_index_by_id]}
+                if spec_index_by_id is not None
+                else {}
+            ),
         },
         "eval_seconds": round(time.perf_counter() - t0, 2),
     }
@@ -937,6 +991,11 @@ def _eval_z3spec_checkpoint(
                 "pass_at_k": rb["pass_at_k"],
                 "counts_correct": rb["counts_correct"],
                 "n_samples": rb["n_samples"],
+                **(
+                    {"eval_indices": [spec_index_by_id[m.spec_id] for m in mut_list if m.spec_id in spec_index_by_id]}
+                    if spec_index_by_id is not None
+                    else {}
+                ),
             }
 
     if include_joint_exec and (guard is None or guard.remaining_sec >= 75.0):
@@ -965,6 +1024,10 @@ def _eval_z3spec_checkpoint(
         ]
         out["z3_id_joint_exec_acc"] = float(np.mean(hits))
         out["z3_id_joint_exec_hits"] = hits
+        if spec_index_by_id is not None:
+            out["z3_id_joint_exec_indices"] = [
+                spec_index_by_id[m.spec_id] for m in exec_items if m.spec_id in spec_index_by_id
+            ]
 
     return out
 
@@ -999,11 +1062,13 @@ def _eval_public_ood_benchmarks(
     pyrefute_path: Path | None = None,
     guard: WallClockGuard | None = None,
     grade_workers: int = 8,
+    only_keys: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Zero-shot OOD evaluation on HumanEval+, MBPP+, CRUXEval-I/O, and PyRefute-600 test.
 
     Parallelizes sandbox grading with `ThreadPoolExecutor(max_workers=8)` and calls
     `grade_humaneval_plus` / `grade_mbpp_plus` from `popper.eval.runner` when available.
+    When `only_keys` is provided, runs ONLY the specified sub-benchmarks.
     """
     from datasets import load_dataset
 
@@ -1024,6 +1089,10 @@ def _eval_public_ood_benchmarks(
     t0 = time.perf_counter()
     results: dict[str, Any] = {}
     max_workers = max(1, int(grade_workers))
+    wanted = set(only_keys) if only_keys is not None else None
+
+    def _want(key: str) -> bool:
+        return wanted is None or key in wanted
 
     def _time_low(min_sec: float = 90.0) -> bool:
         if guard is not None and guard.remaining_sec < min_sec:
@@ -1032,48 +1101,53 @@ def _eval_public_ood_benchmarks(
         return False
 
     # 1. CRUXEval-I and CRUXEval-O (first n_crux_items of 800, deterministic)
-    if not _time_low(90.0):
+    if (_want("cruxeval_i") or _want("cruxeval_o")) and not _time_low(90.0):
         try:
             crux = list(load_dataset("cruxeval-org/cruxeval", split="test"))[:n_crux_items]
-            p_i = [
-                format_chat_prompt(tokenizer, build_cruxeval_input_prompt(r["code"], r["output"]), model_id)
-                for r in crux
-            ]
-            outs_i, _, _, _ = _batch_generate(
-                model,
-                tokenizer,
-                p_i,
-                max_new_tokens=256,
-                temperature=0.0,
-                batch_size=gen_batch_size,
-                stop_strings=["</answer>"],
-            )
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-                hits_i = list(
-                    ex.map(lambda pair: 1 if grade_cruxeval_i(pair[0]["code"], pair[0]["output"], pair[1]) else 0, zip(crux, outs_i))
+            if _want("cruxeval_i"):
+                p_i = [
+                    format_chat_prompt(tokenizer, build_cruxeval_input_prompt(r["code"], r["output"]), model_id)
+                    for r in crux
+                ]
+                outs_i, _, _, _ = _batch_generate(
+                    model,
+                    tokenizer,
+                    p_i,
+                    max_new_tokens=256,
+                    temperature=0.0,
+                    batch_size=gen_batch_size,
+                    stop_strings=["</answer>"],
                 )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    hits_i = list(
+                        ex.map(
+                            lambda pair: 1 if grade_cruxeval_i(pair[0]["code"], pair[0]["output"], pair[1]) else 0,
+                            zip(crux, outs_i),
+                        )
+                    )
+                results["cruxeval_i"] = {"acc": float(np.mean(hits_i)), "n": len(hits_i), "hits": hits_i}
 
-            p_o = [
-                format_chat_prompt(tokenizer, build_cruxeval_output_prompt(r["code"], r["input"]), model_id)
-                for r in crux
-            ]
-            outs_o, _, _, _ = _batch_generate(
-                model,
-                tokenizer,
-                p_o,
-                max_new_tokens=256,
-                temperature=0.0,
-                batch_size=gen_batch_size,
-                stop_strings=["</answer>"],
-            )
-            hits_o = [1 if grade_cruxeval_o(r["output"], o) else 0 for r, o in zip(crux, outs_o)]
-            results["cruxeval_i"] = {"acc": float(np.mean(hits_i)), "n": len(hits_i), "hits": hits_i}
-            results["cruxeval_o"] = {"acc": float(np.mean(hits_o)), "n": len(hits_o), "hits": hits_o}
+            if _want("cruxeval_o") and not _time_low(60.0):
+                p_o = [
+                    format_chat_prompt(tokenizer, build_cruxeval_output_prompt(r["code"], r["input"]), model_id)
+                    for r in crux
+                ]
+                outs_o, _, _, _ = _batch_generate(
+                    model,
+                    tokenizer,
+                    p_o,
+                    max_new_tokens=256,
+                    temperature=0.0,
+                    batch_size=gen_batch_size,
+                    stop_strings=["</answer>"],
+                )
+                hits_o = [1 if grade_cruxeval_o(r["output"], o) else 0 for r, o in zip(crux, outs_o)]
+                results["cruxeval_o"] = {"acc": float(np.mean(hits_o)), "n": len(hits_o), "hits": hits_o}
         except Exception as exc:
             results["cruxeval_error"] = str(exc)
 
     # 2. HumanEval+ (all 164 tasks, N=n_code_samples graded in parallel!)
-    if not _time_low(90.0):
+    if _want("humaneval_plus") and not _time_low(90.0):
         try:
             he = list(load_dataset("evalplus/humanevalplus", split="test"))
             prompts_he = []
@@ -1122,7 +1196,7 @@ def _eval_public_ood_benchmarks(
             results["humaneval_plus_error"] = str(exc)
 
     # 3. MBPP+ (first 200 of 378 tasks, zero overlap with PyRefute-600!)
-    if not _time_low(90.0):
+    if _want("mbpp_plus") and not _time_low(90.0):
         try:
             mbpp = list(load_dataset("evalplus/mbppplus", split="test"))[:200]
             prompts_mb = []
@@ -1171,7 +1245,7 @@ def _eval_public_ood_benchmarks(
             results["mbpp_plus_error"] = str(exc)
 
     # 4. PyRefute-600 held-out test split (if present)
-    if pyrefute_path is not None and pyrefute_path.is_file() and not _time_low(90.0):
+    if _want("pyrefute_test_syn") and pyrefute_path is not None and pyrefute_path.is_file() and not _time_low(90.0):
         try:
             all_pr = load_pyrefute_dataset(pyrefute_path)
             pr_test = [t for t in all_pr if t.split == "test"][:120]
@@ -1314,20 +1388,23 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         print(f"[popper] Certified {len(train_mut_pool)} training mutants in band={epsilon_band}")
     train_spec_map = {s.spec_id: s for s in splits["train_all"]}
 
-    # Stratified 60-item (12/family) & 100-item (20/family) subsets for fast mid-run & L4 N=32 evals
-    id_mid_idx = _select_stratified_mid60_indices(id_specs, per_family=12)
-    ood_mid_idx = _select_stratified_mid60_indices(ood_specs, per_family=12)
-    id_specs_mid60 = [id_specs[i] for i in id_mid_idx]
-    ood_specs_mid60 = [ood_specs[i] for i in ood_mid_idx]
-    id_mid_spec_ids = {s.spec_id for s in id_specs_mid60}
-    id_muts_mid60 = [m for m in mut_narrow_id if m.spec_id in id_mid_spec_ids]
-
+    # Strictly nested stratified subsets: mid60 (12/family) ⊂ strat100 (20/family) ⊂ full200
+    id_spec_index_by_id = {s.spec_id: idx for idx, s in enumerate(id_specs)}
     id_strat100_idx = _select_stratified_indices(id_specs, per_family=20)
     ood_strat100_idx = _select_stratified_indices(ood_specs, per_family=20)
     id_specs_strat100 = [id_specs[i] for i in id_strat100_idx]
     ood_specs_strat100 = [ood_specs[i] for i in ood_strat100_idx]
     id_strat100_spec_ids = {s.spec_id for s in id_specs_strat100}
     id_muts_strat100 = [m for m in mut_narrow_id if m.spec_id in id_strat100_spec_ids]
+
+    id_mid_idx = _select_nested_mid60_indices(id_specs, id_strat100_idx, per_family=12)
+    ood_mid_idx = _select_nested_mid60_indices(ood_specs, ood_strat100_idx, per_family=12)
+    assert set(id_mid_idx).issubset(set(id_strat100_idx)), "id_mid_idx must be strictly nested in id_strat100_idx"
+    assert set(ood_mid_idx).issubset(set(ood_strat100_idx)), "ood_mid_idx must be strictly nested in ood_strat100_idx"
+    id_specs_mid60 = [id_specs[i] for i in id_mid_idx]
+    ood_specs_mid60 = [ood_specs[i] for i in ood_mid_idx]
+    id_mid_spec_ids = {s.spec_id for s in id_specs_mid60}
+    id_muts_mid60 = [m for m in mut_narrow_id if m.spec_id in id_mid_spec_ids]
 
     # Load PyRefute-600 if needed
     pyrefute_path = REPO_ROOT / "src" / "popper" / "data" / "pyrefute_600.json"
@@ -1523,6 +1600,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 include_extra_bands=None,
                 include_joint_exec=False,
                 guard=guard,
+                spec_index_by_id=id_spec_index_by_id,
             )
             meta = {
                 "final_eval_shrunk": True,
@@ -1556,6 +1634,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 include_extra_bands=strat_extra,
                 include_joint_exec=True,
                 guard=guard,
+                spec_index_by_id=id_spec_index_by_id,
             )
             meta = {
                 "final_eval_shrunk": True,
@@ -1579,6 +1658,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 include_extra_bands=extra_bands,
                 include_joint_exec=True,
                 guard=guard,
+                spec_index_by_id=id_spec_index_by_id,
             )
             meta = {"final_eval_shrunk": False, "final_eval_mode": "full200_n32"}
         return z3_res, meta
@@ -1586,7 +1666,15 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     # 3. Handle pure `base_eval` arm (evaluates step=0 comprehensively once per model family!)
     if arm == "base_eval":
         z3_full, final_eval_meta = _run_guarded_final_eval(include_extra=True)
-        mid60_metrics = _compute_mid60_slice_metrics(z3_full, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
+        mid60_metrics = _compute_mid60_slice_metrics(
+            z3_full,
+            id_mid_idx,
+            ood_mid_idx,
+            id_specs,
+            mut_narrow_id,
+            eval_id_indices=final_eval_meta.get("eval_id_indices"),
+            eval_ood_indices=final_eval_meta.get("eval_ood_indices"),
+        )
         trajectory["0"] = {"step": 0, "kl_from_base": 0.0, **mid60_metrics, **z3_full}
         out_path = MANIFEST_DIR / f"{run_id}.json"
         # Save verified checkpoint manifest BEFORE public_ood so Z3Spec metrics are never lost!
@@ -1732,24 +1820,40 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 break
             rng_sft.shuffle(sft_pairs)
             ep_losses = []
-            for i in range(0, len(sft_pairs), sft_bs):
+            i = 0
+            while i < len(sft_pairs):
                 chunk = sft_pairs[i : i + sft_bs]
                 p_list = [x[0] for x in chunk]
                 c_list = [x[1] for x in chunk]
                 p_ids, c_ids = _encode_prompt_completion_ids(tokenizer, p_list, c_list, append_eos=True)
-                optimizer.zero_grad()
-                tok_lp, mask, _ = _compute_token_logprobs(
-                    model,
-                    tokenizer,
-                    prompt_id_lists=p_ids,
-                    completion_id_lists=c_ids,
-                    requires_grad=True,
-                )
-                loss = -(tok_lp * mask).sum() / mask.sum().clamp(min=1.0)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
-                ep_losses.append(float(loss.item()))
+                try:
+                    optimizer.zero_grad(set_to_none=True)
+                    tok_lp, mask, _ = _compute_token_logprobs(
+                        model,
+                        tokenizer,
+                        prompt_id_lists=p_ids,
+                        completion_id_lists=c_ids,
+                        requires_grad=True,
+                        chunk_tokens=logprob_chunk_tokens,
+                    )
+                    loss = -(tok_lp * mask).sum() / mask.sum().clamp(min=1.0)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    ep_losses.append(float(loss.item()))
+                    i += len(chunk)
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and sft_bs > 1:
+                        sft_bs = max(1, sft_bs // 2)
+                        optimizer.zero_grad(set_to_none=True)
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        print(
+                            f"[popper] Falsify-SFT OOM at epoch {ep+1} idx {i} -> backing off sft_bs to {sft_bs} & retrying",
+                            flush=True,
+                        )
+                        continue
+                    raise
             step_logs.append({"epoch": ep + 1, "sft_loss": float(np.mean(ep_losses))})
             print(f"[popper] Falsify-SFT epoch {ep+1}/{epochs}: loss={np.mean(ep_losses):.4f}")
 
@@ -1766,7 +1870,15 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         if use_lora and hasattr(model, "merge_adapter"):
             model.merge_adapter()
         z3_final, final_eval_meta = _run_guarded_final_eval(include_extra=False)
-        mid60_metrics = _compute_mid60_slice_metrics(z3_final, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
+        mid60_metrics = _compute_mid60_slice_metrics(
+            z3_final,
+            id_mid_idx,
+            ood_mid_idx,
+            id_specs,
+            mut_narrow_id,
+            eval_id_indices=final_eval_meta.get("eval_id_indices"),
+            eval_ood_indices=final_eval_meta.get("eval_ood_indices"),
+        )
         trajectory["100"] = {"step": 100, "kl_from_base": round(kl_final, 5), **mid60_metrics, **z3_final}
         out_path = MANIFEST_DIR / f"{run_id}.json"
         # Save pre-OOD atomic manifest so trained Z3Spec + KL are never lost!
@@ -2116,7 +2228,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                                 mask[:, :t_min],
                                 p_pos=mb_p_pos,
                                 max_completion_tokens=max_completion_tokens,
-                                beta=1.0,
+                                beta=float(cfg.get("nopo_beta", 1.0)),
                             )
                             * mb_scale
                         )
@@ -2215,6 +2327,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 max_new_tokens=max_completion_tokens,
                 gen_batch_size=eval_gen_bs,
                 ref_gen_batch_size=ref_eval_gen_bs,
+                spec_index_by_id=id_spec_index_by_id,
             )
             trajectory[str(step)] = {
                 "step": step,
@@ -2253,6 +2366,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         )
 
     # 6. Final Full Checkpoint Evaluation (step == completed_steps), guarded by WallClockGuard
+    pyrefute_pre_ood: dict[str, Any] = {}
     existing_traj = trajectory.get(str(completed_steps))
     if (
         isinstance(existing_traj, dict)
@@ -2264,6 +2378,20 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             flush=True,
         )
         kl_final = float(existing_traj.get("kl_from_base", 0.0))
+        if env_name == "pyrefute_600" and pyrefute_path.is_file():
+            if use_lora and hasattr(model, "merge_adapter"):
+                model.merge_adapter()
+            pyrefute_pre_ood = _eval_public_ood_benchmarks(
+                model,
+                tokenizer,
+                model_id,
+                gen_batch_size=max(16, eval_gen_bs // 2),
+                n_code_samples=8,
+                n_crux_items=200,
+                pyrefute_path=pyrefute_path,
+                guard=None,
+                only_keys=("pyrefute_test_syn",),
+            )
         z3_final = {
             "z3_id_syn": existing_traj["z3_id_syn"],
             "z3_ood_syn": existing_traj["z3_ood_syn"],
@@ -2289,10 +2417,33 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         # Merge LoRA once after training + checkpoint + KL measurement for 2.5x faster final eval!
         if use_lora and hasattr(model, "merge_adapter"):
             model.merge_adapter()
+        # P1-3: Prioritize PyRefute-600 held-out test eval FIRST when env_name == "pyrefute_600"
+        # so pyrefute_dual_beats_forward is NEVER starved by WallClockGuard!
+        if env_name == "pyrefute_600" and pyrefute_path.is_file():
+            print("[popper] Prioritizing PyRefute-600 test eval before Z3Spec/public OOD", flush=True)
+            pyrefute_pre_ood = _eval_public_ood_benchmarks(
+                model,
+                tokenizer,
+                model_id,
+                gen_batch_size=max(16, eval_gen_bs // 2),
+                n_code_samples=8,
+                n_crux_items=200,
+                pyrefute_path=pyrefute_path,
+                guard=None,
+                only_keys=("pyrefute_test_syn",),
+            )
         z3_final, final_eval_meta = _run_guarded_final_eval(
-            include_extra=arm in ("falsify_only", "popperian_dual", "forward_only")
+            include_extra=(env_name != "pyrefute_600") and arm in ("falsify_only", "popperian_dual", "forward_only")
         )
-        mid60_metrics = _compute_mid60_slice_metrics(z3_final, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
+        mid60_metrics = _compute_mid60_slice_metrics(
+            z3_final,
+            id_mid_idx,
+            ood_mid_idx,
+            id_specs,
+            mut_narrow_id,
+            eval_id_indices=final_eval_meta.get("eval_id_indices"),
+            eval_ood_indices=final_eval_meta.get("eval_ood_indices"),
+        )
         trajectory[str(completed_steps)] = {
             "step": completed_steps,
             "kl_from_base": round(kl_final, 5),
@@ -2301,7 +2452,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         }
 
     out_path = MANIFEST_DIR / f"{run_id}.json"
-    # Pre-OOD atomic checkpoint manifest so trained Z3Spec + trajectory + KL are never lost!
+    # Pre-OOD atomic checkpoint manifest so trained Z3Spec + trajectory + KL (+ PyRefute if prioritized) are never lost!
+    initial_pub_ood: dict[str, Any] = {**pyrefute_pre_ood, "status": "pending"} if run_public_ood else dict(pyrefute_pre_ood)
     manifest = {
         "run_id": run_id,
         "git_sha": git_sha,
@@ -2321,7 +2473,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             "step_logs": step_logs,
             "trajectory": trajectory,
             "final_z3": z3_final,
-            "public_ood": {"status": "pending"},
+            "public_ood": initial_pub_ood,
         },
         "per_item_outcomes": {
             "z3_id_syn_counts": z3_final["z3_id_syn"]["counts_correct"],
@@ -2331,9 +2483,14 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     }
     write_verified_manifest(out_path, manifest)
 
-    ood_pub: dict[str, Any] = {}
+    ood_pub: dict[str, Any] = dict(pyrefute_pre_ood)
     if run_public_ood and guard.remaining_sec >= 240.0:
-        ood_pub = _eval_public_ood_benchmarks(
+        rem_ood_keys = (
+            ("cruxeval_i", "cruxeval_o", "humaneval_plus", "mbpp_plus")
+            if "pyrefute_test_syn" in pyrefute_pre_ood
+            else None
+        )
+        rest_pub = _eval_public_ood_benchmarks(
             model,
             tokenizer,
             model_id,
@@ -2342,9 +2499,17 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             n_crux_items=200,
             pyrefute_path=pyrefute_path,
             guard=guard,
+            only_keys=rem_ood_keys,
         )
+        ood_pub.update(rest_pub)
+        if "pyrefute_test_syn" in pyrefute_pre_ood:
+            ood_pub["pyrefute_test_syn"] = pyrefute_pre_ood["pyrefute_test_syn"]
+            ood_pub["ood_eval_seconds"] = round(
+                float(pyrefute_pre_ood.get("ood_eval_seconds", 0.0)) + float(rest_pub.get("ood_eval_seconds", 0.0)),
+                2,
+            )
     elif run_public_ood:
-        ood_pub = {"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)}
+        ood_pub.update({"skipped_by_wall_guard": True, "remaining_sec": round(guard.remaining_sec, 1)})
 
     manifest["wall_seconds"] = round(time.monotonic() - t_start, 2)
     manifest["metrics"]["public_ood"] = ood_pub

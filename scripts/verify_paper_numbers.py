@@ -535,7 +535,7 @@ def _render_table4_phase0_gates(
         "|---|---|---|---|",
         "| `Z3Spec-1000` Split Disjointness | 0% SHA-256 code overlap across 1,200 specs | `0` overlaps (`800` train / `200` ID / `200` OOD; `1,200/1,200` `z3_unsat`) | **PASS (Verified Locally)** |",
         "| `Z3Spec` Offline Blind-Heuristic Audit (`narrow`) | Low shallow/constant hit rate (`< 5.0%`) | `0.0%` shallow zero / `1.5%` AST-const (`id_test`, `100.0%` pure-AST) | **PASS (Verified Locally)** |",
-        "| `PyRefute-600` Zero-Overlap Audit | 0 ID & 0 AST-hash overlaps vs. `MBPP+`/`HE+` | `0` ID / `0` hash overlaps (`487` tasks: `341` train / `146` test; `319` mutants) | **PASS (Verified Locally)** |",
+        "| `PyRefute-600` Zero-Overlap Audit | 0 ID, AST-hash & cross/intra-split dupes vs. `MBPP+`/`HE+` | `0` ID / `0` hash / `0` dupes (`483` tasks: `340` train / `143` test; `318` mutants) | **PASS (Verified Locally)** |",
         f"| Live Base $\\pi_0$ Blind-Spec Leakage (`KC4`) | `< 15.0%` on narrow mutants ($S$ hidden) | {obs_kc4} | {st_kc4} |",
         f"| Live `z3_fallback_rate` (`P0-G6`) | `< 2.0%` on base $\\pi_0$ synthesis | {obs_fb} | {st_fb} |",
         f"| Completion Truncation @ `384/512` Tokens | `< 5.0%` (else bump ceiling) | {obs_tr} | {st_tr} |",
@@ -1800,24 +1800,24 @@ def check_dataset_statistics(
         n_mbpp, n_lc = src_c.get("mbpp_disjoint", 0), src_c.get("leetcode", 0)
         n_mut, n_mut_tr, n_mut_te = len(mut_items), mut_split_c.get("train", 0), mut_split_c.get("test", 0)
 
-        ledger.record(CAT_DATASETS, "pyrefute_total_487", n_total == 487, f"total={n_total}")
-        if n_total != 487:
-            errors.append(f"PyRefute total tasks {n_total} != 487")
+        ledger.record(CAT_DATASETS, "pyrefute_total_483", n_total == 483, f"total={n_total}")
+        if n_total != 483:
+            errors.append(f"PyRefute total tasks {n_total} != 483")
 
-        ok_pr_splits = n_tr == 341 and n_te == 146
-        ledger.record(CAT_DATASETS, "pyrefute_splits_341_146", ok_pr_splits, f"{n_tr}/{n_te}")
+        ok_pr_splits = n_tr == 340 and n_te == 143
+        ledger.record(CAT_DATASETS, "pyrefute_splits_340_143", ok_pr_splits, f"{n_tr}/{n_te}")
         if not ok_pr_splits:
-            errors.append(f"PyRefute train/test ({n_tr}/{n_te}) != (341/146)")
+            errors.append(f"PyRefute train/test ({n_tr}/{n_te}) != (340/143)")
 
-        ok_pr_srcs = n_mbpp == 226 and n_lc == 261
-        ledger.record(CAT_DATASETS, "pyrefute_sources_226_261", ok_pr_srcs, f"mbpp={n_mbpp}, lc={n_lc}")
+        ok_pr_srcs = n_mbpp == 222 and n_lc == 261
+        ledger.record(CAT_DATASETS, "pyrefute_sources_222_261", ok_pr_srcs, f"mbpp={n_mbpp}, lc={n_lc}")
         if not ok_pr_srcs:
-            errors.append(f"PyRefute sources ({n_mbpp}/{n_lc}) != (226/261)")
+            errors.append(f"PyRefute sources ({n_mbpp}/{n_lc}) != (222/261)")
 
-        ok_pr_muts = n_mut == 319 and n_mut_tr == 223 and n_mut_te == 96
-        ledger.record(CAT_DATASETS, "pyrefute_mutants_319_223_96", ok_pr_muts, f"{n_mut} ({n_mut_tr}/{n_mut_te})")
+        ok_pr_muts = n_mut == 318 and n_mut_tr == 223 and n_mut_te == 95
+        ledger.record(CAT_DATASETS, "pyrefute_mutants_318_223_95", ok_pr_muts, f"{n_mut} ({n_mut_tr}/{n_mut_te})")
         if not ok_pr_muts:
-            errors.append(f"PyRefute mutants ({n_mut}: {n_mut_tr}/{n_mut_te}) != (319: 223/96)")
+            errors.append(f"PyRefute mutants ({n_mut}: {n_mut_tr}/{n_mut_te}) != (318: 223/95)")
 
         tids = [it.get("task_id") for it in p_items]
         ok_unique_tids = len(tids) == len(set(tids))
@@ -1831,6 +1831,28 @@ def check_dataset_statistics(
         ledger.record(CAT_DATASETS, "pyrefute_zero_train_test_task_id_overlap", tid_ov == 0, f"overlaps={tid_ov}")
         if tid_ov != 0:
             errors.append(f"PyRefute train/test task_id overlap: {tid_ov}")
+
+        ast_hashes_all = [str(it.get("ast_hash", "")) for it in p_items]
+        dup_ast_hashes = len(ast_hashes_all) - len(set(ast_hashes_all))
+        ledger.record(
+            CAT_DATASETS,
+            "pyrefute_zero_duplicate_ast_hashes",
+            dup_ast_hashes == 0,
+            f"duplicates={dup_ast_hashes}",
+        )
+        if dup_ast_hashes != 0:
+            errors.append(f"PyRefute duplicate ast_hash count: {dup_ast_hashes}")
+
+        norm_prompts_all = [" ".join(str(it.get("prompt", "")).split()).lower() for it in p_items]
+        dup_prompts = len(norm_prompts_all) - len(set(norm_prompts_all))
+        ledger.record(
+            CAT_DATASETS,
+            "pyrefute_zero_duplicate_prompts",
+            dup_prompts == 0,
+            f"duplicates={dup_prompts}",
+        )
+        if dup_prompts != 0:
+            errors.append(f"PyRefute duplicate normalized prompt count: {dup_prompts}")
 
         valid_ast_hashes = sum(
             1

@@ -921,13 +921,17 @@ def _compute_p0_g5_envelopes(
 
         max_base_p1_ood = max(float(p["pass1_ood"]) for p in base_traj)
         max_base_p1_id = max(float(p["pass1_id"]) for p in base_traj)
+        retains_p1_ood = float(cand_last["pass1_ood"]) >= max_base_p1_ood - pass1_match_tol
+        retains_p1_id = float(cand_last["pass1_id"]) >= max_base_p1_id - pass1_match_tol
+        chk_ood["max_baseline_pass1"] = max_base_p1_ood
+        chk_ood["retains_pass1_within_tol"] = retains_p1_ood
+        chk_id["max_baseline_pass1"] = max_base_p1_id
+        chk_id["retains_pass1_within_tol"] = retains_p1_id
         chk_ood["strict_envelope_pareto_dominates"] = bool(
-            chk_ood["margin_over_envelope_pass32"] > 0.0
-            and float(cand_last["pass1_ood"]) >= max_base_p1_ood - pass1_match_tol
+            chk_ood["margin_over_envelope_pass32"] > 0.0 and retains_p1_ood
         )
         chk_id["strict_envelope_pareto_dominates"] = bool(
-            chk_id["margin_over_envelope_pass32"] > 0.0
-            and float(cand_last["pass1_id"]) >= max_base_p1_id - pass1_match_tol
+            chk_id["margin_over_envelope_pass32"] > 0.0 and retains_p1_id
         )
         envelopes[baseline] = {"ood": chk_ood, "id": chk_id}
 
@@ -1231,14 +1235,25 @@ def _compute_preregistered_verdicts(
         env_nopo_id = envelopes_q15["nopo"]["id"]
         env_synexec_id = envelopes_q15["syn_exec"]["id"]
 
+        fwd_retains_p1_ood = bool(env_fwd_ood.get("retains_pass1_within_tol", True))
+        nopo_retains_p1_ood = bool(env_nopo_ood.get("retains_pass1_within_tol", True))
+        synexec_retains_p1_ood = bool(env_synexec_ood.get("retains_pass1_within_tol", True))
+        fwd_retains_p1_id = bool(env_fwd_id.get("retains_pass1_within_tol", True))
+        nopo_retains_p1_id = bool(env_nopo_id.get("retains_pass1_within_tol", True))
+        synexec_retains_p1_id = bool(env_synexec_id.get("retains_pass1_within_tol", True))
+
         fwd_step50_ok = env_fwd_ood["step50_margin_pass32"] is None or env_fwd_ood["step50_margin_pass32"] >= 0.03
         fwd_kl_ok = env_fwd_ood["kl_matched_margin_pass32"] is None or env_fwd_ood["kl_matched_margin_pass32"] >= 0.03
-        beats_fwd_env_3pp_ood = bool(env_fwd_ood["passes_h2_envelope_gate"] and fwd_step50_ok and fwd_kl_ok)
+        beats_fwd_env_3pp_ood = bool(
+            env_fwd_ood["passes_h2_envelope_gate"] and fwd_retains_p1_ood and fwd_step50_ok and fwd_kl_ok
+        )
         dominates_nopo_ood = bool(
-            env_nopo_ood["passes_h2_envelope_gate"] or env_nopo_ood["strict_envelope_pareto_dominates"]
+            (env_nopo_ood["passes_h2_envelope_gate"] and nopo_retains_p1_ood)
+            or env_nopo_ood["strict_envelope_pareto_dominates"]
         )
         dominates_synexec_ood = bool(
-            env_synexec_ood["passes_h2_envelope_gate"] or env_synexec_ood["strict_envelope_pareto_dominates"]
+            (env_synexec_ood["passes_h2_envelope_gate"] and synexec_retains_p1_ood)
+            or env_synexec_ood["strict_envelope_pareto_dominates"]
         )
         kc2_triggered = not (beats_fwd_env_3pp_ood and dominates_nopo_ood and dominates_synexec_ood)
 
@@ -1249,20 +1264,23 @@ def _compute_preregistered_verdicts(
             "missing": [],
             "criteria": (
                 "Popperian-Dual beats Forward-Only full trajectory envelope (+step 50 +KL-matched) by >= +3.0 pp OOD pass@32 "
-                "AND Pareto-dominates both NOPO and Syn+Exec envelopes"
+                "at matched pass@1 (>= max_base_p1 - 0.02) AND Pareto-dominates both NOPO and Syn+Exec envelopes"
             ),
             "checks": {
                 "beats_forward_envelope_3pp_ood": beats_fwd_env_3pp_ood,
+                "retains_forward_pass1_within_2pp_ood": fwd_retains_p1_ood,
                 "beats_forward_step50_3pp_ood": fwd_step50_ok,
                 "beats_forward_kl_matched_3pp_ood": fwd_kl_ok,
                 "pareto_dominates_nopo_ood": dominates_nopo_ood,
                 "pareto_dominates_syn_exec_ood": dominates_synexec_ood,
-                "beats_forward_envelope_3pp_id": bool(env_fwd_id["passes_h2_envelope_gate"]),
+                "beats_forward_envelope_3pp_id": bool(env_fwd_id["passes_h2_envelope_gate"] and fwd_retains_p1_id),
                 "pareto_dominates_nopo_id": bool(
-                    env_nopo_id["passes_h2_envelope_gate"] or env_nopo_id["strict_envelope_pareto_dominates"]
+                    (env_nopo_id["passes_h2_envelope_gate"] and nopo_retains_p1_id)
+                    or env_nopo_id["strict_envelope_pareto_dominates"]
                 ),
                 "pareto_dominates_syn_exec_id": bool(
-                    env_synexec_id["passes_h2_envelope_gate"] or env_synexec_id["strict_envelope_pareto_dominates"]
+                    (env_synexec_id["passes_h2_envelope_gate"] and synexec_retains_p1_id)
+                    or env_synexec_id["strict_envelope_pareto_dominates"]
                 ),
             },
             "observed": {

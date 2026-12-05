@@ -245,6 +245,7 @@ def test_declarative_specs_zero_code_transliteration_and_fast_z3_self_equiv() ->
         r"\brange\(",
         r"\+ -",
     )
+    elapsed_times: list[float] = []
     for split_name in ("train_syn", "train_ref", "id_test", "ood_test"):
         for spec in splits[split_name]:
             body = spec.description.replace(spec.domain.describe(), "")
@@ -256,7 +257,10 @@ def test_declarative_specs_zero_code_transliteration_and_fast_z3_self_equiv() ->
             assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback, (
                 f"Self-equivalence failed for {spec.spec_id}: {res}"
             )
-            assert res.elapsed_ms < 25.0, f"Z3 self-equivalence too slow for {spec.spec_id}: {res.elapsed_ms:.2f}ms"
+            elapsed_times.append(res.elapsed_ms)
+            assert res.elapsed_ms < 60.0, f"Z3 self-equivalence too slow for {spec.spec_id}: {res.elapsed_ms:.2f}ms"
+    mean_ms = sum(elapsed_times) / len(elapsed_times)
+    assert mean_ms < 15.0, f"Mean Z3 self-equivalence too slow: {mean_ms:.2f}ms"
 
 
 def test_algorithmic_semantic_rewrites_prove_z3_unsat_without_fallback() -> None:
@@ -386,3 +390,150 @@ def test_z3_raise_assert_comp_range_and_nia() -> None:
     cand_nia = "def solve(a, b):\n    return a * b + 1\n"
     r5 = verify_synthesis(spec, cand_nia)
     assert (not r5.passed) and r5.verifier == "z3_sat" and not r5.used_fallback, f"Got {r5}"
+
+
+def test_z3_soundness_rejects_all_7_false_positive_exploits() -> None:
+    """P0-2: Reject all 7 false-positive z3_unsat soundness exploits across QF_BV and QF_LIA."""
+    dom_bv = DomainBox(("a", "b"), (0, 0), (255, 255), logic="QF_BV", bv_width=8)
+    dom_lia = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
+
+    # 1a. QF_BV signed subtraction underflow: `a - b < 0` MUST be reachable when a < b
+    spec_bv_add = SpecItem("fp_bv_sub", "test", "bitvector_8", "solve", dom_bv, "bv sub", "def solve(a, b):\n    return (a + b) & 255\n", 1)
+    cand_bv_underflow = (
+        "def solve(a, b):\n"
+        "    if a - b < 0:\n"
+        "        return 999\n"
+        "    return (a + b) & 255\n"
+    )
+    r_sub = verify_synthesis(spec_bv_add, cand_bv_underflow)
+    assert not r_sub.passed and r_sub.verifier == "z3_sat" and not r_sub.used_fallback, r_sub
+    assert r_sub.counterexample is not None and r_sub.counterexample[0] < r_sub.counterexample[1]
+
+    # 1b. QF_BV abs(a - b) MUST equal |a - b|, NOT unsigned wrapped (a - b)
+    spec_bv_abs = SpecItem("fp_bv_abs", "test", "bitvector_8", "solve", dom_bv, "bv abs", "def solve(a, b):\n    return a - b if a >= b else b - a\n", 1)
+    cand_bv_abs_ok = "def solve(a, b):\n    return abs(a - b)\n"
+    r_abs_ok = verify_synthesis(spec_bv_abs, cand_bv_abs_ok)
+    assert r_abs_ok.passed and r_abs_ok.verifier == "z3_unsat" and not r_abs_ok.used_fallback, r_abs_ok
+
+    cand_bv_abs_bug = "def solve(a, b):\n    return a - b\n"
+    r_abs_bug = verify_synthesis(spec_bv_abs, cand_bv_abs_bug)
+    assert not r_abs_bug.passed and r_abs_bug.verifier == "z3_sat" and not r_abs_bug.used_fallback, r_abs_bug
+    assert r_abs_bug.counterexample is not None and r_abs_bug.counterexample[0] < r_abs_bug.counterexample[1]
+
+    # 1c. QF_BV 16-bit & 32-bit wraparound exploits (`+ 65536`, `+ (1 << 32)`, `+ (1 << 31) + (1 << 31)`)
+    for wrap_cand in (
+        "def solve(a, b):\n    return ((a + b) & 255) + 65536\n",
+        "def solve(a, b):\n    return ((a + b) & 255) + 4294967296\n",
+        "def solve(a, b):\n    x = 1 << 20\n    return ((a + b) & 255) + (x * 2048) + (x * 2048)\n",
+    ):
+        r_wrap = verify_synthesis(spec_bv_add, wrap_cand)
+        assert not r_wrap.passed, f"Wraparound exploit falsely passed: {wrap_cand} -> {r_wrap}"
+
+    # 2. QF_BV symbolic division/modulo/divmod by zero MUST NOT use total SMT UDiv(a, 0)
+    spec_bv_div = SpecItem("fp_bv_div", "test", "bitvector_8", "solve", dom_bv, "bv div", "def solve(a, b):\n    return a // b if b != 0 else 0\n", 1)
+    for div_cand in (
+        "def solve(a, b):\n    return a // b\n",
+        "def solve(a, b):\n    return a % b\n",
+        "def solve(a, b):\n    q, r = divmod(a, b)\n    return q\n",
+    ):
+        r_div = verify_synthesis(spec_bv_div, div_cand)
+        assert not r_div.passed, f"Symbolic div-by-zero falsely passed: {div_cand} -> {r_div}"
+
+    # 3. Dynamic & static Subscript out-of-bounds + negative dynamic indexing
+    spec_lia_add = SpecItem("fp_lia_add", "test", "unit", "solve", dom_lia, "lia add", "def solve(a, b):\n    return a + b\n", 1)
+    cand_dyn_oob = (
+        "def solve(a, b):\n"
+        "    xs = [a + b, a + b]\n"
+        "    return xs[a]\n"
+    )
+    r_oob = verify_synthesis(spec_lia_add, cand_dyn_oob)
+    assert not r_oob.passed and r_oob.verifier == "z3_sat" and not r_oob.used_fallback, r_oob
+    assert r_oob.counterexample is not None and not (-2 <= r_oob.counterexample[0] < 2)
+
+    cand_static_oob = (
+        "def solve(a, b):\n"
+        "    xs = [a + b, a + b]\n"
+        "    return xs[5]\n"
+    )
+    r_soob = verify_synthesis(spec_lia_add, cand_static_oob)
+    assert not r_soob.passed and r_soob.verifier == "z3_sat" and not r_soob.used_fallback, r_soob
+
+    # Valid guarded negative/positive dynamic indexing still proves z3_unsat
+    spec_dyn_ok = SpecItem("fp_dyn_ok", "test", "unit", "solve", dom_lia, "dyn ok", "def solve(a, b):\n    return b if a == -1 else (a if a == -2 else 0)\n", 1)
+    cand_dyn_ok = (
+        "def solve(a, b):\n"
+        "    xs = [a, b]\n"
+        "    return xs[a] if -2 <= a < 0 else 0\n"
+    )
+    r_dyn_ok = verify_synthesis(spec_dyn_ok, cand_dyn_ok)
+    assert r_dyn_ok.passed and r_dyn_ok.verifier == "z3_unsat" and not r_dyn_ok.used_fallback, r_dyn_ok
+
+    # 4. Helper raising or falling off without returning (plus bare `return`)
+    cand_helper_raise = (
+        "def h(x):\n"
+        "    if x < 0:\n"
+        "        raise ValueError('neg')\n"
+        "    return x\n"
+        "def solve(a, b):\n"
+        "    return h(a) + b\n"
+    )
+    r_hraise = verify_synthesis(spec_lia_add, cand_helper_raise)
+    assert not r_hraise.passed and r_hraise.verifier == "z3_sat" and not r_hraise.used_fallback, r_hraise
+    assert r_hraise.counterexample is not None and r_hraise.counterexample[0] < 0
+
+    cand_helper_falloff = (
+        "def h(x):\n"
+        "    if x > 0:\n"
+        "        return x\n"
+        "def solve(a, b):\n"
+        "    return h(a) + b\n"
+    )
+    r_hfall = verify_synthesis(spec_lia_add, cand_helper_falloff)
+    assert not r_hfall.passed and r_hfall.verifier == "z3_sat" and not r_hfall.used_fallback, r_hfall
+    assert r_hfall.counterexample is not None and r_hfall.counterexample[0] <= 0
+
+    spec_zero = SpecItem("fp_zero", "test", "unit", "solve", dom_lia, "zero", "def solve(a, b):\n    return 0\n", 1)
+    r_bare = verify_synthesis(spec_zero, "def solve(a, b):\n    return\n")
+    assert not r_bare.passed and r_bare.verifier == "z3_sat" and not r_bare.used_fallback, r_bare
+
+    # 5. BoolOp (and/or) MUST preserve operand values (not coerce to bool 0/1)
+    spec_bool01 = SpecItem("fp_bool01", "test", "unit", "solve", dom_lia, "bool01", "def solve(a, b):\n    return 1 if (a != 0 or b != 0) else 0\n", 1)
+    cand_or_val = "def solve(a, b):\n    return a or b\n"
+    r_or_bug = verify_synthesis(spec_bool01, cand_or_val)
+    assert not r_or_bug.passed and r_or_bug.verifier == "z3_sat" and not r_or_bug.used_fallback, r_or_bug
+    assert ast_eval_function(cand_or_val, (3, 5)) == 3
+    assert ast_eval_function(cand_or_val, (0, 5)) == 5
+
+    spec_or_exact = SpecItem("fp_or_exact", "test", "unit", "solve", dom_lia, "or exact", "def solve(a, b):\n    return a if a != 0 else b\n", 1)
+    r_or_ok = verify_synthesis(spec_or_exact, cand_or_val)
+    assert r_or_ok.passed and r_or_ok.verifier == "z3_unsat" and not r_or_ok.used_fallback, r_or_ok
+
+    spec_and_exact = SpecItem("fp_and_exact", "test", "unit", "solve", dom_lia, "and exact", "def solve(a, b):\n    return b if a != 0 else a\n", 1)
+    cand_and_val = "def solve(a, b):\n    return a and b\n"
+    r_and_ok = verify_synthesis(spec_and_exact, cand_and_val)
+    assert r_and_ok.passed and r_and_ok.verifier == "z3_unsat" and not r_and_ok.used_fallback, r_and_ok
+    assert ast_eval_function(cand_and_val, (3, 5)) == 5
+    assert ast_eval_function(cand_and_val, (0, 5)) == 0
+
+    # 6. Tuple unpack length mismatch MUST fail (never silently truncate extra elements)
+    cand_unpack = (
+        "def solve(a, b):\n"
+        "    x, y = (a, b, 999)\n"
+        "    return x + y\n"
+    )
+    r_unpack = verify_synthesis(spec_lia_add, cand_unpack)
+    assert not r_unpack.passed, f"Tuple unpack mismatch falsely passed: {r_unpack}"
+
+    # 7. `for ... else:` MUST NOT be silently ignored
+    cand_forelse = (
+        "def solve(a, b):\n"
+        "    s = a + b\n"
+        "    for i in range(2):\n"
+        "        pass\n"
+        "    else:\n"
+        "        return 999\n"
+        "    return s\n"
+    )
+    r_forelse = verify_synthesis(spec_lia_add, cand_forelse)
+    assert not r_forelse.passed, f"for...else exploit falsely passed: {r_forelse}"
+

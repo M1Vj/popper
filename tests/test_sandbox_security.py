@@ -16,9 +16,11 @@ from popper.envs.sandbox import ASTSafetyError, check_ast_safety, run_in_sandbox
         "def f(x):\n    return __builtins__\n",
         # Dunder __import__
         "def f(x):\n    return __import__('os').system('echo pwned')\n",
-        # Disallowed import os / subprocess / sys
+        # Disallowed import os / subprocess / sys / operator (attrgetter dunder bypass)
         "import os\ndef f(x):\n    return os.getcwd()\n",
         "from subprocess import Popen\ndef f(x):\n    return 1\n",
+        "import operator\ndef f(x):\n    return operator.attrgetter('__class__.__base__.__subclasses__')(())\n",
+        "from operator import attrgetter\ndef f(x):\n    return attrgetter('__class__.__base__.__subclasses__')(())\n",
         # Dangerous builtins eval / exec / open / getattr
         "def f(x):\n    return eval('1+1')\n",
         "def f(x):\n    return open('/etc/passwd').read()\n",
@@ -59,12 +61,12 @@ def test_sandbox_kills_memory_bomb() -> None:
     mem_code = (
         "def f(x):\n"
         "    blocks = []\n"
-        "    for i in range(60):\n"
+        "    for i in range(80):\n"
         "        blocks.append(bytearray(b'x') * (12 * 1024 * 1024))\n"
-        "        s = sum(range(50000))\n"
+        "        s = sum(range(250000))\n"
         "    return len(blocks) + s\n"
     )
-    res = run_in_sandbox(mem_code, "f", [[1]], timeout_sec=2.0, max_rss_mb=180.0)
+    res = run_in_sandbox(mem_code, "f", [[1]], timeout_sec=2.0, max_rss_mb=150.0)
     assert not res.ok
     assert res.rss_exceeded or res.timed_out or (res.error is not None)
 
@@ -132,4 +134,20 @@ def test_trusted_test_harness_runs_numpy_while_rejecting_malicious_candidate() -
         )
         assert not res_bad.ok
         assert res_bad.ast_rejected
+
+
+def test_sandbox_non_json_serializable_return_gives_structured_error() -> None:
+    """P2-6: Returning a non-JSON-serializable value (set/object) fails cleanly without NoSandboxResult."""
+    for code in (
+        "def f(x):\n    return {x, x + 1}\n",
+        "def f(x):\n    return object()\n",
+    ):
+        res = run_in_sandbox(code, "f", [[1]], timeout_sec=1.5)
+        assert not res.ok
+        assert not res.ast_rejected
+        assert not res.timed_out
+        assert res.error is not None
+        assert res.error.startswith("SerializationError:"), f"Expected structured SerializationError, got {res}"
+        assert "NoSandboxResult" not in res.error
+
 

@@ -309,6 +309,28 @@ def generate_frozen_vectors_hypothesis(
     return vectors[:n_vectors]
 
 
+def _strict_eq(a: Any, b: Any) -> bool:
+    """Equality check that distinguishes `bool` from `int`/`float` recursively (`True != 1`, `False != 0`)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_strict_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        if len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if not any(type(kb) is type(k) and kb == k and _strict_eq(va, vb) for kb, vb in b.items()):
+                return False
+        return True
+    if type(a) is not type(b):
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a == b
+        return False
+    return a == b
+
+
 def verify_pyrefute_synthesis(task: PyRefuteTask, candidate_code: str) -> tuple[bool, str | None]:
     """Grade candidate Python implementation against frozen 64-vector oracle in root-safe sandbox."""
     sb = run_in_sandbox(
@@ -323,7 +345,7 @@ def verify_pyrefute_synthesis(task: PyRefuteTask, candidate_code: str) -> tuple[
     if len(sb.results) != len(task.frozen_outputs):
         return False, "OutputLengthMismatch"
     for got, exp in zip(sb.results, task.frozen_outputs):
-        if got != exp:
+        if not _strict_eq(got, exp):
             return False, "WrongAnswer"
     return True, None
 
@@ -356,7 +378,7 @@ def verify_pyrefute_witness(
     if not sb_mut.ok or len(sb_mut.results) != 1:
         # Only a genuine runtime exception raised by the mutant on a valid input counts.
         return bool(sb_mut.error and sb_mut.error.startswith("RuntimeError:"))
-    return sb_mut.results[0] != sb_ref.results[0]
+    return not _strict_eq(sb_mut.results[0], sb_ref.results[0])
 
 
 def verify_zero_overlap_against_evalplus(

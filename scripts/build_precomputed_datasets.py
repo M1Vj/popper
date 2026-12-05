@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -20,6 +21,7 @@ from popper.envs.mutants import (
 )
 from popper.envs.pyrefute import (
     PyRefuteTask,
+    _strict_eq,
     filter_disjoint_mbpp,
     generate_frozen_vectors_hypothesis,
     is_primitive_leetcode_task,
@@ -222,8 +224,8 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
             if sb.timed_out or sb.rss_exceeded or sb.ast_rejected:
                 continue
             if sb.ok and len(sb.results) == len(ref_outs):
-                fails = [i for i, (g, e) in enumerate(zip(sb.results, ref_outs)) if g != e]
-                passes = [i for i, (g, e) in enumerate(zip(sb.results, ref_outs)) if g == e]
+                fails = [i for i, (g, e) in enumerate(zip(sb.results, ref_outs)) if not _strict_eq(g, e)]
+                passes = [i for i, (g, e) in enumerate(zip(sb.results, ref_outs)) if _strict_eq(g, e)]
                 if not fails or not passes:
                     continue
                 n_fail = len(fails)
@@ -241,12 +243,22 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
             return chosen[1], chosen[2], chosen[3]
         return None, None, None
 
+    def _normalize_prompt(text: str) -> str:
+        return re.sub(r"\s+", " ", text.strip().lower())
+
+    seen_ast_hashes: set[str] = set()
+    seen_norm_prompts: set[str] = set()
+
     mbpp_tasks: list[PyRefuteTask] = []
     # 1. mbpp-disjoint
     for idx, row in enumerate(mbpp_disjoint):
         if len(mbpp_tasks) >= 320:
             break
         code = row["code"]
+        code_hash = normalized_ast_hash(code)
+        norm_prompt = _normalize_prompt(row.get("text", ""))
+        if code_hash in seen_ast_hashes or (norm_prompt and norm_prompt in seen_norm_prompts):
+            continue
         try:
             tree = ast.parse(code)
             fns = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
@@ -272,6 +284,9 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
             if len({json.dumps(x, sort_keys=True) for x in sb.results}) < 2:
                 continue
             mcode, fail_in, pass_in = _mutate_python(code, entry, vecs, sb.results)
+            seen_ast_hashes.add(code_hash)
+            if norm_prompt:
+                seen_norm_prompts.add(norm_prompt)
             mbpp_tasks.append(
                 PyRefuteTask(
                     task_id=f"mbpp_{row['task_id']}",
@@ -280,7 +295,7 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
                     entry_point=entry,
                     prompt=row["text"],
                     reference_code=code,
-                    ast_hash=normalized_ast_hash(code),
+                    ast_hash=code_hash,
                     frozen_inputs=vecs,
                     frozen_outputs=sb.results,
                     mutant_code=mcode,
@@ -307,6 +322,10 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
         if not is_primitive_leetcode_task(code, prompt=prompt, entry_point=entry):
             continue
         unwrapped = unwrap_solution_method(code, entry)
+        unwrapped_hash = normalized_ast_hash(unwrapped)
+        norm_prompt = _normalize_prompt(prompt[:1200])
+        if unwrapped_hash in seen_ast_hashes or (norm_prompt and norm_prompt in seen_norm_prompts):
+            continue
         try:
             tree = ast.parse(code)
             target_fn = None
@@ -327,6 +346,9 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
             if len({json.dumps(x, sort_keys=True) for x in sb.results}) < 2:
                 continue
             mcode, fail_in, pass_in = _mutate_python(unwrapped, entry, vecs, sb.results)
+            seen_ast_hashes.add(unwrapped_hash)
+            if norm_prompt:
+                seen_norm_prompts.add(norm_prompt)
             lc_tasks.append(
                 PyRefuteTask(
                     task_id=f"lc_{row.get('task_id', idx)}",
@@ -335,7 +357,7 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
                     entry_point=entry,
                     prompt=prompt[:1200],
                     reference_code=unwrapped,
-                    ast_hash=normalized_ast_hash(unwrapped),
+                    ast_hash=unwrapped_hash,
                     frozen_inputs=vecs,
                     frozen_outputs=sb.results,
                     mutant_code=mcode,
@@ -375,6 +397,11 @@ def build_pyrefute_600(out_path: Path) -> dict[str, Any]:
         return out
 
     tasks = _assign_splits(mbpp_tasks, test_frac=0.30) + _assign_splits(lc_tasks, test_frac=0.30)
+
+    # Enforce strict zero intra-dataset and cross-split AST-hash and normalized-prompt uniqueness.
+    assert len({t.ast_hash for t in tasks}) == len(tasks), "Duplicate ast_hash detected in PyRefute tasks"
+    norm_prompts = [_normalize_prompt(t.prompt) for t in tasks if t.prompt.strip()]
+    assert len(set(norm_prompts)) == len(norm_prompts), "Duplicate normalized prompt detected in PyRefute tasks"
 
     overlap_report = verify_zero_overlap_against_evalplus(tasks, mbppplus, heplus)
     assert overlap_report["zero_leakage_ok"], f"Overlap detected: {overlap_report}"

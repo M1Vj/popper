@@ -128,18 +128,16 @@ def _est_min_remaining_sec(job: dict) -> float:
     if arm == "phase0_calibration":
         return 360.0 if _is_fast_gpu else 540.0
     if arm == "base_eval":
-        if _is_fast_gpu:
-            return 360.0
-        return 720.0 if is_small else 1080.0
+        return 1500.0
     if arm == "falsify_sft":
-        return 420.0 if _is_fast_gpu else 840.0
+        return 600.0 if _is_fast_gpu else 1000.0
     if arm == "spurious_reward":
-        return 480.0 if _is_fast_gpu else 900.0
+        return 700.0 if _is_fast_gpu else 1100.0
     # 100-step RLVR jobs
     if _is_fast_gpu:
-        return 660.0 if is_small else 840.0
+        return 1400.0 if is_small else 1600.0
     if _is_l4_or_better:
-        return 1200.0 if is_small else 1500.0
+        return 1800.0
     # T4: only start a 2nd LoRA RL job if plenty of room (normally 1 per burst max)
     return 1800.0
 
@@ -300,12 +298,15 @@ def _is_manifest_complete(job: dict[str, Any]) -> bool:
     if not mp.is_file():
         return False
     arm = job.get("arm", "")
-    if arm in ("phase0_calibration", "base_eval"):
+    if arm == "phase0_calibration":
         return True
     try:
         data = json.loads(mp.read_text(encoding="utf-8"))
+        metrics = data.get("metrics", {}) or {}
+        if arm == "base_eval":
+            return ("final_z3" in metrics) and (metrics.get("final_eval_mode") != "mid60_n32")
         if arm == "falsify_sft":
-            return len(data.get("metrics", {}).get("step_logs", [])) >= 1
+            return len(metrics.get("step_logs", [])) >= 1
         target_steps = int(job.get("steps", 100))
         done = int(data.get("completed_steps", target_steps))
         if arm == "spurious_reward":
@@ -467,7 +468,7 @@ def main() -> int:
                 pass
 
     still_pending = [
-        rid for rid in args.queue if not (MANIFEST_DIR / _manifest_filename_for_job(job_map[rid])).is_file()
+        rid for rid in args.queue if not _is_manifest_complete(job_map[rid])
     ]
     print(f"[{args.worker_name}] Reached max_rounds={args.max_rounds}; remaining={still_pending}", flush=True)
     return 1 if still_pending else 0

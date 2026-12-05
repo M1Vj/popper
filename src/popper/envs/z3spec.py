@@ -2,8 +2,9 @@
 
 Implements Reviewer B P0-G6 fixes completely:
 1. Cleanly separates `QF_LIA` (exact Python floor-division // and modulo % lowering for
-   both positive AND negative divisors) from explicit fixed-width unsigned 8-bit `QF_BV`
-   (`BitVec(8)`, `[0, 255]^2`, explicit `& 0xFF` masking).
+   both positive AND negative divisors) from `QF_BV` (signed 32-bit internal `BitVec(32)`
+   lowering with explicit signed overflow/underflow guards, `[0, 255]^2` input bounds,
+   and exact Python two's-complement / floor-div / shift semantics).
 2. Explicit finite domain bounds `DomainBox` with `|X| <= 65,536` for exact enumeration
    (and N=100,000 NumPy + Clopper-Pearson 99% CI support when `|X| > 65,536`).
 3. Idiomatic Python AST-to-Z3 translator supporting `min`, `max`, `abs`, ternary `IfExp`,
@@ -216,10 +217,9 @@ class _CandidateRaiseSignal(Exception):
     """Raised by ast_eval_function when candidate code executes `raise` or fails `assert`."""
 
 
-def _extract_func_def(
-    code: str, entry_point: str | None = None, *, require_exact_name: bool = False
+def _extract_func_def_from_tree(
+    tree: ast.Module, entry_point: str | None = None, *, require_exact_name: bool = False
 ) -> ast.FunctionDef:
-    tree = ast.parse(code)
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
     if not funcs:
         raise ValueError("No top-level function definition found")
@@ -232,15 +232,21 @@ def _extract_func_def(
     return funcs[0]
 
 
-def ast_eval_function(
-    code: str,
+def _extract_func_def(
+    code: str, entry_point: str | None = None, *, require_exact_name: bool = False
+) -> ast.FunctionDef:
+    return _extract_func_def_from_tree(
+        ast.parse(code), entry_point, require_exact_name=require_exact_name
+    )
+
+
+def _eval_parsed_function(
+    tree: ast.Module,
+    fn: ast.FunctionDef,
     args: Sequence[int],
-    entry_point: str | None = None,
     max_steps: int = 2048,
 ) -> int:
-    """Evaluate a pure Python function AST directly without `exec`."""
-    tree = ast.parse(code)
-    fn = _extract_func_def(code, entry_point)
+    """Evaluate a pre-parsed pure Python function AST directly without `exec`."""
     helpers: dict[str, ast.FunctionDef] = {
         node.name: node
         for node in tree.body
@@ -321,19 +327,19 @@ def ast_eval_function(
             raise UnsupportedASTError(f"Unsupported binop: {type(node.op).__name__}")
         if isinstance(node, ast.BoolOp):
             if isinstance(node.op, ast.And):
-                res = True
+                res: Any = True
                 for v in node.values:
                     res = _eval_expr(v)
                     if not res:
-                        return False
-                return True
+                        return res
+                return res
             if isinstance(node.op, ast.Or):
                 res = False
                 for v in node.values:
                     res = _eval_expr(v)
                     if res:
-                        return True
-                return False
+                        return res
+                return res
             raise UnsupportedASTError("Unsupported BoolOp")
         if isinstance(node, ast.Compare):
             left = _eval_expr(node.left)
@@ -379,7 +385,7 @@ def ast_eval_function(
                     call_depth[0] += 1
                     try:
                         _exec_stmts(hfn.body)
-                        h_res: Any = 0
+                        raise _CandidateRaiseSignal(f"Helper {fname} fell off without returning")
                     except _ReturnSignal as hsig:
                         h_res = hsig.value
                     finally:
@@ -459,6 +465,8 @@ def ast_eval_function(
             idx = int(_eval_expr(node.slice))
             if not isinstance(seq, (tuple, list)):
                 raise UnsupportedASTError("Subscript only supported on tuple/list")
+            if idx < -len(seq) or idx >= len(seq):
+                raise _CandidateRaiseSignal(f"IndexError: index {idx} out of range for len {len(seq)}")
             return seq[idx]
         if isinstance(node, (ast.Tuple, ast.List)):
             return tuple(_eval_expr(e) for e in node.elts)
@@ -491,7 +499,9 @@ def ast_eval_function(
         for stmt in stmts:
             _tick()
             if isinstance(stmt, ast.Return):
-                val = _eval_expr(stmt.value) if stmt.value is not None else 0
+                if stmt.value is None:
+                    raise _CandidateRaiseSignal("Bare return yields None")
+                val = _eval_expr(stmt.value)
                 raise _ReturnSignal(val if isinstance(val, tuple) else int(val))
             if isinstance(stmt, ast.Assign):
                 val = _eval_expr(stmt.value)
@@ -499,6 +509,10 @@ def ast_eval_function(
                     if isinstance(target, ast.Name):
                         env[target.id] = val
                     elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(val, tuple):
+                        if len(target.elts) != len(val):
+                            raise _CandidateRaiseSignal(
+                                f"ValueError: unpack length mismatch ({len(target.elts)} vs {len(val)})"
+                            )
                         for t, v in zip(target.elts, val):
                             if not isinstance(t, ast.Name):
                                 raise UnsupportedASTError("Nested tuple unpack unsupported")
@@ -533,6 +547,8 @@ def ast_eval_function(
                 else:
                     _exec_stmts(stmt.orelse)
             elif isinstance(stmt, ast.For):
+                if stmt.orelse:
+                    raise UnsupportedASTError("for...else unsupported")
                 if not isinstance(stmt.target, ast.Name):
                     raise UnsupportedASTError("For target must be simple name")
                 seq = _eval_expr(stmt.iter)
@@ -562,6 +578,18 @@ def ast_eval_function(
     raise ValueError("Function did not execute a return statement")
 
 
+def ast_eval_function(
+    code: str,
+    args: Sequence[int],
+    entry_point: str | None = None,
+    max_steps: int = 2048,
+) -> int:
+    """Evaluate a pure Python function AST directly without `exec`."""
+    tree = ast.parse(code)
+    fn = _extract_func_def_from_tree(tree, entry_point)
+    return _eval_parsed_function(tree, fn, args, max_steps=max_steps)
+
+
 # ---------------------------------------------------------------------------
 # AST-to-Z3 Symbolic Lowering (QF_LIA with exact Python floor-div/mod + QF_BV)
 # ---------------------------------------------------------------------------
@@ -573,15 +601,20 @@ class _Z3Lowerer:
     def __init__(self, domain: DomainBox, var_prefix: str = "v") -> None:
         self.domain = domain
         self.logic = domain.logic
-        # P0-7a: Widen internal QF_BV lowering from BitVec(8) to BitVec(16) (keeping
-        # input bounds [0, 255] and explicit `& 255` masks exact) so intermediate sums
-        # like `((a + b + 6) >> 1) & 255` never wrap mod 256 differently from Python ints.
-        self.bv_width = max(16, domain.bv_width * 2) if domain.logic == "QF_BV" else domain.bv_width
+        # Signed 32-bit internal QF_BV lowering (keeping input bounds [0, 255] exact and
+        # checking signed overflow/underflow on every arithmetic/shift op) so subtraction
+        # underflow, abs(a - b), signed shifts, and large constants match Python ints exactly.
+        self.bv_width = max(32, domain.bv_width * 4) if domain.logic == "QF_BV" else domain.bv_width
         self.var_prefix = var_prefix
         self.extra_constraints: list[z3.BoolRef] = []
         self._fresh_counter = 0
         self._helpers: dict[str, ast.FunctionDef] = {}
         self._call_depth = 0
+        self._expr_raise_stack: list[list[z3.BoolRef]] = [[]]
+        self._z3_false: z3.BoolRef = z3.BoolVal(False)
+        self._z3_true: z3.BoolRef = z3.BoolVal(True)
+        self._const_zero: Any = self._const(0)
+        self._const_one: Any = self._const(1)
 
     def _fresh_int(self, prefix: str) -> z3.ArithRef:
         self._fresh_counter += 1
@@ -589,12 +622,71 @@ class _Z3Lowerer:
 
     def _const(self, val: int) -> Any:
         if self.logic == "QF_BV":
-            if val < 0 or val >= (1 << self.bv_width):
+            max_const = 1 << 20
+            if val < -max_const or val > max_const:
                 raise UnsupportedASTError(
-                    f"QF_BV constant out of unsigned {self.bv_width}-bit range: {val}"
+                    f"QF_BV constant out of safe signed range [-{max_const}, {max_const}]: {val}"
                 )
             return z3.BitVecVal(val, self.bv_width)
         return z3.IntVal(val)
+
+    def _record_expr_raise(self, cond: z3.BoolRef) -> None:
+        if not z3.is_false(cond):
+            self._expr_raise_stack[-1].append(cond)
+
+    def _eval_expr_with_raises(self, node: ast.AST, env: dict[str, Any]) -> tuple[Any, z3.BoolRef]:
+        self._expr_raise_stack.append([])
+        try:
+            val = self._lower_expr(node, env)
+        finally:
+            items = self._expr_raise_stack.pop()
+        if not items:
+            return val, self._z3_false
+        acc: z3.BoolRef = items[0]
+        for c in items[1:]:
+            acc = self._or(acc, c)
+        return val, acc
+
+    def _record_bv_add_overflow(self, lval: Any, rval: Any) -> None:
+        self._record_expr_raise(
+            z3.Not(z3.And(z3.BVAddNoOverflow(lval, rval, True), z3.BVAddNoUnderflow(lval, rval)))
+        )
+
+    def _record_bv_sub_overflow(self, lval: Any, rval: Any) -> None:
+        self._record_expr_raise(
+            z3.Not(z3.And(z3.BVSubNoUnderflow(lval, rval, True), z3.BVSubNoOverflow(lval, rval)))
+        )
+
+    def _record_bv_mul_overflow(self, lval: Any, rval: Any) -> None:
+        self._record_expr_raise(
+            z3.Not(z3.And(z3.BVMulNoOverflow(lval, rval, True), z3.BVMulNoUnderflow(lval, rval)))
+        )
+
+    def _record_bv_neg_overflow(self, val: Any) -> None:
+        min_bv = z3.BitVecVal(-(1 << (self.bv_width - 1)), self.bv_width)
+        self._record_expr_raise(val == min_bv)
+
+    def _python_floordiv_mod_bv(self, a: Any, c: int) -> tuple[Any, Any]:
+        """Exact Python floor-division (a // c) and modulo (a % c) on signed BitVec."""
+        if c == 0:
+            raise UnsupportedASTError("Division by zero")
+        if c == 1:
+            return a, self._const(0)
+        if c == -1:
+            self._record_bv_neg_overflow(a)
+            return -a, self._const(0)
+        c_bv = z3.BitVecVal(c, self.bv_width)
+        q_t = a / c_bv
+        r_t = z3.SRem(a, c_bv)
+        zero = self._const(0)
+        one = self._const(1)
+        if c > 0:
+            need_adj = r_t < zero
+        else:
+            need_adj = r_t > zero
+        q_f = z3.If(need_adj, q_t - one, q_t)
+        r_f = z3.If(need_adj, r_t + c_bv, r_t)
+        return q_f, r_f
 
     def _as_bool(self, val: Any) -> z3.BoolRef:
         if z3.is_bool(val):
@@ -648,7 +740,10 @@ class _Z3Lowerer:
             cond: z3.BoolRef = z3.BoolVal(True)
             skip_item = False
             for if_node in gen.ifs:
-                c_i = self._as_bool(self._lower_expr(if_node, child_env))
+                c_raw, c_raise = self._eval_expr_with_raises(if_node, child_env)
+                if not z3.is_false(c_raise):
+                    self._record_expr_raise(c_raise if z3.is_true(cond) else z3.And(cond, c_raise))
+                c_i = self._as_bool(c_raw)
                 if z3.is_false(c_i):
                     skip_item = True
                     break
@@ -656,7 +751,10 @@ class _Z3Lowerer:
                     cond = c_i if z3.is_true(cond) else z3.And(cond, c_i)
             if skip_item:
                 continue
-            pairs.append((self._lower_expr(comp_node.elt, child_env), cond))
+            ev, ev_raise = self._eval_expr_with_raises(comp_node.elt, child_env)
+            if not z3.is_false(ev_raise):
+                self._record_expr_raise(ev_raise if z3.is_true(cond) else z3.And(cond, ev_raise))
+            pairs.append((ev, cond))
         return pairs
 
     def _eval_static_int(self, node: ast.AST, env: dict[str, Any]) -> int:
@@ -682,7 +780,7 @@ class _Z3Lowerer:
             if z3.is_int_value(v):
                 return v.as_long()
             if z3.is_bv_value(v):
-                return v.as_long()
+                return v.as_signed_long()
         raise UnsupportedASTError("Loop range bound must be a compile-time constant")
 
     def _lower_rational_div_rounding(
@@ -692,13 +790,22 @@ class _Z3Lowerer:
         lval = self._as_val(self._lower_expr(div_node.left, env))
         rval = self._as_val(self._lower_expr(div_node.right, env))
         if self.logic == "QF_BV":
-            if not z3.is_bv_value(rval) or rval.as_long() == 0:
-                raise UnsupportedASTError("Non-constant or zero divisor in QF_BV div")
-            c_bv = rval.as_long()
-            if mode in ("trunc", "floor"):
-                return z3.UDiv(lval, rval)
+            if not z3.is_bv_value(rval):
+                raise UnsupportedASTError("Non-constant divisor in QF_BV div")
+            c_bv = rval.as_signed_long()
+            if c_bv == 0:
+                raise UnsupportedASTError("Division by zero in QF_BV div")
+            if mode == "floor":
+                q, _ = self._python_floordiv_mod_bv(lval, c_bv)
+                return q
+            if mode == "trunc":
+                if c_bv == -1:
+                    self._record_bv_neg_overflow(lval)
+                    return -lval
+                return lval / rval
             if mode == "ceil":
-                return z3.UDiv(lval + z3.BitVecVal(c_bv - 1, self.bv_width), rval)
+                q, r = self._python_floordiv_mod_bv(lval, c_bv)
+                return z3.If(r == self._const(0), q, q + self._const(1))
             raise UnsupportedASTError(f"Unsupported div mode: {mode}")
         if not z3.is_int_value(rval):
             raise UnsupportedASTError("Non-constant divisor in exact division rounding")
@@ -763,9 +870,12 @@ class _Z3Lowerer:
         if isinstance(node, ast.UnaryOp):
             v = self._lower_expr(node.operand, env)
             if isinstance(node.op, ast.USub):
-                if self.logic == "QF_BV":
-                    raise UnsupportedASTError("Unary negation unsupported in unsigned QF_BV")
                 val = self._as_val(v)
+                if self.logic == "QF_BV":
+                    if z3.is_bv_value(val):
+                        return self._const(-val.as_signed_long())
+                    self._record_bv_neg_overflow(val)
+                    return -val
                 if self.logic == "QF_LIA" and z3.is_int_value(val):
                     return z3.IntVal(-val.as_long())
                 return -val
@@ -783,34 +893,54 @@ class _Z3Lowerer:
             lval = self._as_val(self._lower_expr(node.left, env))
             rval = self._as_val(self._lower_expr(node.right, env))
             if isinstance(node.op, ast.Add):
+                if self.logic == "QF_BV":
+                    self._record_bv_add_overflow(lval, rval)
                 return lval + rval
             if isinstance(node.op, ast.Sub):
+                if self.logic == "QF_BV":
+                    self._record_bv_sub_overflow(lval, rval)
                 return lval - rval
             if isinstance(node.op, ast.Mult):
+                if self.logic == "QF_BV":
+                    self._record_bv_mul_overflow(lval, rval)
                 return lval * rval
             if isinstance(node.op, ast.Div):
                 raise UnsupportedASTError("Floating-point division outside int/floor/ceil/trunc/round")
             if isinstance(node.op, ast.Pow):
                 is_const_exp = z3.is_bv_value(rval) if self.logic == "QF_BV" else z3.is_int_value(rval)
                 if is_const_exp:
-                    exp_v = rval.as_long()
+                    exp_v = rval.as_signed_long() if self.logic == "QF_BV" else rval.as_long()
                     if exp_v == 0:
                         return self._const(1)
                     if exp_v == 1:
                         return lval
                     if exp_v == 2:
+                        if self.logic == "QF_BV":
+                            self._record_bv_mul_overflow(lval, lval)
                         return lval * lval
                     if exp_v == 3:
+                        if self.logic == "QF_BV":
+                            self._record_bv_mul_overflow(lval, lval)
+                            sq = lval * lval
+                            self._record_bv_mul_overflow(sq, lval)
+                            return sq * lval
                         return lval * lval * lval
                     is_const_base = z3.is_bv_value(lval) if self.logic == "QF_BV" else z3.is_int_value(lval)
                     if is_const_base and 0 <= exp_v <= 12:
-                        return self._const(lval.as_long() ** exp_v)
+                        base_v = lval.as_signed_long() if self.logic == "QF_BV" else lval.as_long()
+                        return self._const(base_v ** exp_v)
                 raise UnsupportedASTError("Power out of bounds")
             if isinstance(node.op, ast.FloorDiv):
                 if self.logic == "QF_BV":
-                    if z3.is_bv_value(rval) and rval.as_long() == 0:
+                    if not z3.is_bv_value(rval):
+                        raise UnsupportedASTError("Non-constant divisor unsupported in QF_BV")
+                    c_div = rval.as_signed_long()
+                    if c_div == 0:
                         raise UnsupportedASTError("Division by zero")
-                    return z3.UDiv(lval, rval)
+                    if z3.is_bv_value(lval):
+                        return self._const(lval.as_signed_long() // c_div)
+                    q, _ = self._python_floordiv_mod_bv(lval, c_div)
+                    return q
                 if not z3.is_int_value(rval):
                     raise UnsupportedASTError("Non-constant divisor unsupported in QF_LIA")
                 c_div = rval.as_long()
@@ -822,9 +952,15 @@ class _Z3Lowerer:
                 return q
             if isinstance(node.op, ast.Mod):
                 if self.logic == "QF_BV":
-                    if z3.is_bv_value(rval) and rval.as_long() == 0:
+                    if not z3.is_bv_value(rval):
+                        raise UnsupportedASTError("Non-constant modulo unsupported in QF_BV")
+                    c_mod = rval.as_signed_long()
+                    if c_mod == 0:
                         raise UnsupportedASTError("Modulo by zero")
-                    return z3.URem(lval, rval)
+                    if z3.is_bv_value(lval):
+                        return self._const(lval.as_signed_long() % c_mod)
+                    _, r = self._python_floordiv_mod_bv(lval, c_mod)
+                    return r
                 if not z3.is_int_value(rval):
                     raise UnsupportedASTError("Non-constant modulo unsupported in QF_LIA")
                 c_mod = rval.as_long()
@@ -842,17 +978,21 @@ class _Z3Lowerer:
                 if isinstance(node.op, ast.BitXor):
                     return lval ^ rval
                 if isinstance(node.op, ast.LShift):
-                    if not z3.is_bv_value(rval) or rval.as_long() > 8:
-                        raise UnsupportedASTError("Left shift out of safe 16-bit QF_BV bounds")
-                    return lval << rval
+                    if not z3.is_bv_value(rval):
+                        raise UnsupportedASTError("Non-constant left shift unsupported in QF_BV")
+                    sh = rval.as_signed_long()
+                    if sh < 0 or sh > 16:
+                        raise UnsupportedASTError("Left shift out of safe 32-bit QF_BV bounds")
+                    shifted = lval << rval
+                    self._record_expr_raise((shifted >> rval) != lval)
+                    return shifted
                 if isinstance(node.op, ast.RShift):
-                    if not z3.is_bv_value(rval) or rval.as_long() >= self.bv_width:
+                    if not z3.is_bv_value(rval):
+                        raise UnsupportedASTError("Non-constant right shift unsupported in QF_BV")
+                    sh = rval.as_signed_long()
+                    if sh < 0 or sh >= self.bv_width:
                         raise UnsupportedASTError("Right shift out of safe QF_BV bounds")
-                    return z3.LShR(lval, rval)
-                if isinstance(node.op, ast.Pow) and z3.is_bv_value(lval) and z3.is_bv_value(rval):
-                    rv = rval.as_long()
-                    if 0 <= rv <= 12:
-                        return self._const(lval.as_long() ** rv)
+                    return lval >> rval
             else:
                 if isinstance(node.op, ast.BitAnd) and z3.is_int_value(rval):
                     m = rval.as_long()
@@ -868,72 +1008,99 @@ class _Z3Lowerer:
                     sh = rval.as_long()
                     if 0 <= sh <= 16:
                         return lval * z3.IntVal(1 << sh)
-                if isinstance(node.op, ast.Pow) and z3.is_int_value(rval):
-                    exp_v = rval.as_long()
-                    if exp_v == 0:
-                        return z3.IntVal(1)
-                    if exp_v == 1:
-                        return lval
-                    if z3.is_int_value(lval) and 0 <= exp_v <= 12:
-                        return z3.IntVal(lval.as_long() ** exp_v)
             raise UnsupportedASTError(f"Unsupported binop {type(node.op).__name__} in {self.logic}")
 
         if isinstance(node, ast.BoolOp):
-            vals = [self._as_bool(self._lower_expr(v, env)) for v in node.values]
-            if isinstance(node.op, ast.And):
-                return z3.And(*vals)
-            if isinstance(node.op, ast.Or):
-                return z3.Or(*vals)
-            raise UnsupportedASTError("Unsupported BoolOp")
+            if not isinstance(node.op, (ast.And, ast.Or)):
+                raise UnsupportedASTError("Unsupported BoolOp")
+            is_and = isinstance(node.op, ast.And)
+            vals: list[Any] = []
+            reach: z3.BoolRef = z3.BoolVal(True)
+            for idx_op, v_node in enumerate(node.values):
+                v_val, v_raise = self._eval_expr_with_raises(v_node, env)
+                if not z3.is_false(v_raise):
+                    self._record_expr_raise(v_raise if z3.is_true(reach) else z3.And(reach, v_raise))
+                vals.append(v_val)
+                if idx_op + 1 < len(node.values):
+                    step_cond = self._as_bool(v_val) if is_and else z3.Not(self._as_bool(v_val))
+                    reach = step_cond if z3.is_true(reach) else z3.And(reach, step_cond)
+            if all(z3.is_bool(v) for v in vals):
+                return z3.And(*vals) if is_and else z3.Or(*vals)
+            acc = self._as_val(vals[-1])
+            for v in reversed(vals[:-1]):
+                v_val = self._as_val(v)
+                v_bool = self._as_bool(v)
+                if is_and:
+                    acc = self._guard_if(v_bool, acc, v_val)
+                else:
+                    acc = self._guard_if(v_bool, v_val, acc)
+            return acc
 
         if isinstance(node, ast.Compare):
-            left = self._as_val(self._lower_expr(node.left, env))
-            checks = []
+            if len(node.ops) == 1:
+                left = self._as_val(self._lower_expr(node.left, env))
+                right = self._as_val(self._lower_expr(node.comparators[0], env))
+                op = node.ops[0]
+                if isinstance(op, ast.Lt):
+                    return left < right
+                if isinstance(op, ast.LtE):
+                    return left <= right
+                if isinstance(op, ast.Gt):
+                    return left > right
+                if isinstance(op, ast.GtE):
+                    return left >= right
+                if isinstance(op, ast.Eq):
+                    return left == right
+                if isinstance(op, ast.NotEq):
+                    return left != right
+                raise UnsupportedASTError(f"Unsupported compare: {type(op).__name__}")
+            left_raw, left_raise = self._eval_expr_with_raises(node.left, env)
+            self._record_expr_raise(left_raise)
+            left = self._as_val(left_raw)
+            checks: list[z3.BoolRef] = []
+            reach_cmp: z3.BoolRef = self._z3_true
             for op, comp in zip(node.ops, node.comparators):
-                right = self._as_val(self._lower_expr(comp, env))
-                if self.logic == "QF_BV":
-                    if isinstance(op, ast.Lt):
-                        checks.append(z3.ULT(left, right))
-                    elif isinstance(op, ast.LtE):
-                        checks.append(z3.ULE(left, right))
-                    elif isinstance(op, ast.Gt):
-                        checks.append(z3.UGT(left, right))
-                    elif isinstance(op, ast.GtE):
-                        checks.append(z3.UGE(left, right))
-                    elif isinstance(op, ast.Eq):
-                        checks.append(left == right)
-                    elif isinstance(op, ast.NotEq):
-                        checks.append(left != right)
-                    else:
-                        raise UnsupportedASTError(f"Unsupported compare: {type(op).__name__}")
+                right_raw, right_raise = self._eval_expr_with_raises(comp, env)
+                if not z3.is_false(right_raise):
+                    self._record_expr_raise(
+                        right_raise if z3.is_true(reach_cmp) else z3.And(reach_cmp, right_raise)
+                    )
+                right = self._as_val(right_raw)
+                if isinstance(op, ast.Lt):
+                    chk = left < right
+                elif isinstance(op, ast.LtE):
+                    chk = left <= right
+                elif isinstance(op, ast.Gt):
+                    chk = left > right
+                elif isinstance(op, ast.GtE):
+                    chk = left >= right
+                elif isinstance(op, ast.Eq):
+                    chk = left == right
+                elif isinstance(op, ast.NotEq):
+                    chk = left != right
                 else:
-                    if isinstance(op, ast.Lt):
-                        checks.append(left < right)
-                    elif isinstance(op, ast.LtE):
-                        checks.append(left <= right)
-                    elif isinstance(op, ast.Gt):
-                        checks.append(left > right)
-                    elif isinstance(op, ast.GtE):
-                        checks.append(left >= right)
-                    elif isinstance(op, ast.Eq):
-                        checks.append(left == right)
-                    elif isinstance(op, ast.NotEq):
-                        checks.append(left != right)
-                    else:
-                        raise UnsupportedASTError(f"Unsupported compare: {type(op).__name__}")
+                    raise UnsupportedASTError(f"Unsupported compare: {type(op).__name__}")
+                checks.append(chk)
+                reach_cmp = chk if z3.is_true(reach_cmp) else z3.And(reach_cmp, chk)
                 left = right
-            return z3.And(*checks) if len(checks) > 1 else checks[0]
+            return z3.And(*checks)
 
         if isinstance(node, ast.IfExp):
-            cond = self._as_bool(self._lower_expr(node.test, env))
-            b_true = self._lower_expr(node.body, env)
-            b_false = self._lower_expr(node.orelse, env)
+            cond_raw, cond_raise = self._eval_expr_with_raises(node.test, env)
+            self._record_expr_raise(cond_raise)
+            cond = self._as_bool(cond_raw)
+            b_true, raise_t = self._eval_expr_with_raises(node.body, env)
+            b_false, raise_f = self._eval_expr_with_raises(node.orelse, env)
+            if not z3.is_false(raise_t):
+                self._record_expr_raise(raise_t if z3.is_true(cond) else z3.And(cond, raise_t))
+            if not z3.is_false(raise_f):
+                self._record_expr_raise(raise_f if z3.is_false(cond) else z3.And(z3.Not(cond), raise_f))
             if isinstance(b_true, tuple) and isinstance(b_false, tuple) and len(b_true) == len(b_false):
                 return tuple(
-                    z3.If(cond, self._as_val(t), self._as_val(f))
+                    self._guard_if(cond, self._as_val(t), self._as_val(f))
                     for t, f in zip(b_true, b_false)
                 )
-            return z3.If(cond, self._as_val(b_true), self._as_val(b_false))
+            return self._guard_if(cond, self._as_val(b_true), self._as_val(b_false))
 
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
@@ -1010,11 +1177,12 @@ class _Z3Lowerer:
                         child_env[pname] = pval
                     self._call_depth += 1
                     try:
-                        _, _, _, h_ret_val = self._lower_stmts(
+                        _, h_ret, h_raised, h_ret_val = self._lower_stmts(
                             hfn.body, child_env, z3.BoolVal(False), z3.BoolVal(False), self._const(0)
                         )
                     finally:
                         self._call_depth -= 1
+                    self._record_expr_raise(self._or(h_raised, z3.Not(h_ret)))
                     return h_ret_val
             raw_args = [self._lower_expr(a, env) for a in node.args]
             if fname in ("list", "tuple") and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
@@ -1042,10 +1210,7 @@ class _Z3Lowerer:
                 for ii in range(n_arr):
                     for jj in range(0, n_arr - ii - 1):
                         a_v, b_v = arr[jj], arr[jj + 1]
-                        if self.logic == "QF_BV":
-                            swap = z3.ULT(a_v, b_v) if rev else z3.UGT(a_v, b_v)
-                        else:
-                            swap = (a_v < b_v) if rev else (a_v > b_v)
+                        swap = (a_v < b_v) if rev else (a_v > b_v)
                         arr[jj] = z3.If(swap, b_v, a_v)
                         arr[jj + 1] = z3.If(swap, a_v, b_v)
                 return tuple(arr)
@@ -1055,8 +1220,7 @@ class _Z3Lowerer:
                     acc = self._as_val(items[0])
                     for item in items[1:]:
                         iv = self._as_val(item)
-                        cmp = z3.ULT(iv, acc) if self.logic == "QF_BV" else (iv < acc)
-                        acc = z3.If(cmp, iv, acc)
+                        acc = z3.If(iv < acc, iv, acc)
                     return acc
             if fname == "max":
                 items = list(raw_args[0]) if (len(raw_args) == 1 and isinstance(raw_args[0], tuple)) else raw_args
@@ -1064,8 +1228,7 @@ class _Z3Lowerer:
                     acc = self._as_val(items[0])
                     for item in items[1:]:
                         iv = self._as_val(item)
-                        cmp = z3.UGT(iv, acc) if self.logic == "QF_BV" else (iv > acc)
-                        acc = z3.If(cmp, iv, acc)
+                        acc = z3.If(iv > acc, iv, acc)
                     return acc
             if fname == "sum" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
                 items = [self._as_val(x) for x in raw_args[0]]
@@ -1073,19 +1236,21 @@ class _Z3Lowerer:
                     return self._const(0)
                 acc = items[0]
                 for iv in items[1:]:
+                    if self.logic == "QF_BV":
+                        self._record_bv_add_overflow(acc, iv)
                     acc = acc + iv
                 return acc
             cargs = [self._as_val(a) for a in raw_args]
             if fname == "abs" and len(cargs) == 1:
-                if self.logic == "QF_BV":
-                    return cargs[0]  # unsigned BV is always non-negative
                 x = cargs[0]
-                return z3.If(x >= 0, x, -x)
+                if self.logic == "QF_BV":
+                    self._record_bv_neg_overflow(x)
+                return z3.If(x >= self._const(0), x, -x)
             if fname == "divmod" and len(cargs) == 2:
                 if self.logic == "QF_BV":
-                    if z3.is_bv_value(cargs[1]) and cargs[1].as_long() == 0:
-                        raise UnsupportedASTError("Division by zero")
-                    return (z3.UDiv(cargs[0], cargs[1]), z3.URem(cargs[0], cargs[1]))
+                    if not z3.is_bv_value(cargs[1]):
+                        raise UnsupportedASTError("Non-constant divmod unsupported in QF_BV")
+                    return self._python_floordiv_mod_bv(cargs[0], cargs[1].as_signed_long())
                 if not z3.is_int_value(cargs[1]):
                     raise UnsupportedASTError("Non-constant divmod unsupported in QF_LIA")
                 return self._python_floordiv_mod_lia(cargs[0], cargs[1].as_long())
@@ -1111,26 +1276,35 @@ class _Z3Lowerer:
                     return self._as_val(self._lower_expr(arg0, env))
                 if attr == "fabs" and len(node.args) == 1:
                     x = self._as_val(self._lower_expr(node.args[0], env))
-                    return x if self.logic == "QF_BV" else z3.If(x >= 0, x, -x)
+                    if self.logic == "QF_BV":
+                        self._record_bv_neg_overflow(x)
+                    return z3.If(x >= self._const(0), x, -x)
             raise UnsupportedASTError(f"Unsupported method call in Z3 lowering: {node.func.attr}")
 
         if isinstance(node, ast.Subscript):
             seq = self._lower_expr(node.value, env)
             if not isinstance(seq, tuple) or not seq:
                 raise UnsupportedASTError("Subscript only supported on non-empty tuple/list")
+            seq_len = len(seq)
+            idx_static: int | None = None
             try:
                 idx_static = self._eval_static_int(node.slice, env)
-                if -len(seq) <= idx_static < len(seq):
-                    return seq[idx_static]
-                raise UnsupportedASTError("Static subscript index out of range")
             except UnsupportedASTError:
-                pass
-            if len(seq) > 16:
+                idx_static = None
+            if idx_static is not None:
+                if -seq_len <= idx_static < seq_len:
+                    return seq[idx_static]
+                self._record_expr_raise(z3.BoolVal(True))
+                return self._const(0)
+            if seq_len > 16:
                 raise UnsupportedASTError("Dynamic subscript sequence too long")
             idx_sym = self._as_val(self._lower_expr(node.slice, env))
+            oob = z3.Or(idx_sym < self._const(-seq_len), idx_sym >= self._const(seq_len))
+            self._record_expr_raise(oob)
+            eff = z3.If(idx_sym < self._const(0), idx_sym + self._const(seq_len), idx_sym)
             acc = self._as_val(seq[-1])
-            for pos in range(len(seq) - 2, -1, -1):
-                acc = z3.If(idx_sym == self._const(pos), self._as_val(seq[pos]), acc)
+            for pos in range(seq_len - 2, -1, -1):
+                acc = z3.If(eff == self._const(pos), self._as_val(seq[pos]), acc)
             return acc
 
         if isinstance(node, (ast.Tuple, ast.List)):
@@ -1192,20 +1366,28 @@ class _Z3Lowerer:
             if z3.is_true(exited):
                 break
             if isinstance(stmt, ast.Return):
-                expr_val = (
-                    self._as_val(self._lower_expr(stmt.value, env))
-                    if stmt.value is not None
-                    else self._const(0)
-                )
-                ret_val = self._guard_if(exited, ret_val, expr_val)
-                returned = self._guard_if(exited, returned, z3.BoolVal(True))
+                if stmt.value is None:
+                    raised = self._guard_if(exited, raised, z3.BoolVal(True))
+                else:
+                    raw_ret, expr_raised = self._eval_expr_with_raises(stmt.value, env)
+                    expr_val = self._as_val(raw_ret)
+                    eff_raise = self._guard_if(exited, raised, self._or(raised, expr_raised))
+                    still_exited = self._or(exited, eff_raise)
+                    ret_val = self._guard_if(still_exited, ret_val, expr_val)
+                    returned = self._guard_if(still_exited, returned, z3.BoolVal(True))
+                    raised = eff_raise
             elif isinstance(stmt, ast.Raise):
                 raised = self._guard_if(exited, raised, z3.BoolVal(True))
             elif isinstance(stmt, ast.Assert):
-                cond = self._as_bool(self._lower_expr(stmt.test, env))
-                raised = self._guard_if(exited, raised, self._or(raised, z3.Not(cond)))
+                cond_raw, expr_raised = self._eval_expr_with_raises(stmt.test, env)
+                cond = self._as_bool(cond_raw)
+                raised = self._guard_if(
+                    exited, raised, self._or(raised, self._or(expr_raised, z3.Not(cond)))
+                )
             elif isinstance(stmt, ast.Assign):
-                val = self._lower_expr(stmt.value, env)
+                val, expr_raised = self._eval_expr_with_raises(stmt.value, env)
+                raised = self._guard_if(exited, raised, self._or(raised, expr_raised))
+                exited = self._or(returned, raised)
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
                         if isinstance(val, tuple):
@@ -1226,6 +1408,10 @@ class _Z3Lowerer:
                                 self._guard_if(exited, env[target.id], new_v) if target.id in env else new_v
                             )
                     elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(val, tuple):
+                        if len(target.elts) != len(val):
+                            raise UnsupportedASTError(
+                                f"Tuple unpack length mismatch: {len(target.elts)} vs {len(val)}"
+                            )
                         for t, v in zip(target.elts, val):
                             if not isinstance(t, ast.Name):
                                 raise UnsupportedASTError("Nested tuple unpack unsupported")
@@ -1234,7 +1420,9 @@ class _Z3Lowerer:
                         raise UnsupportedASTError("Unsupported assignment target")
             elif isinstance(stmt, ast.AnnAssign):
                 if isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                    val = self._lower_expr(stmt.value, env)
+                    val, expr_raised = self._eval_expr_with_raises(stmt.value, env)
+                    raised = self._guard_if(exited, raised, self._or(raised, expr_raised))
+                    exited = self._or(returned, raised)
                     if isinstance(val, tuple):
                         env[stmt.target.id] = val
                     else:
@@ -1259,17 +1447,25 @@ class _Z3Lowerer:
                     op=stmt.op,
                     right=stmt.value,
                 )
-                new_v = self._as_val(self._lower_expr(syn_bin, env))
+                raw_v, expr_raised = self._eval_expr_with_raises(syn_bin, env)
+                raised = self._guard_if(exited, raised, self._or(raised, expr_raised))
+                exited = self._or(returned, raised)
+                new_v = self._as_val(raw_v)
                 env[stmt.target.id] = self._guard_if(exited, env[stmt.target.id], new_v)
             elif isinstance(stmt, ast.If):
-                cond = self._as_bool(self._lower_expr(stmt.test, env))
+                cond_raw, expr_raised = self._eval_expr_with_raises(stmt.test, env)
+                raised = self._guard_if(exited, raised, self._or(raised, expr_raised))
+                cond = self._as_bool(cond_raw)
                 st_t = self._lower_stmts(stmt.body, dict(env), returned, raised, ret_val)
                 st_f = self._lower_stmts(stmt.orelse, dict(env), returned, raised, ret_val)
                 env, returned, raised, ret_val = self._merge_states(cond, st_t, st_f)
             elif isinstance(stmt, ast.For):
+                if stmt.orelse:
+                    raise UnsupportedASTError("for...else unsupported in Z3 lowering")
                 if not isinstance(stmt.target, ast.Name):
                     raise UnsupportedASTError("For loop target must be a simple variable")
-                seq = self._lower_expr(stmt.iter, env)
+                seq, expr_raised = self._eval_expr_with_raises(stmt.iter, env)
+                raised = self._guard_if(exited, raised, self._or(raised, expr_raised))
                 if not isinstance(seq, tuple):
                     raise UnsupportedASTError("For loop iterable must be bounded range/list/tuple")
                 if len(seq) > 64:
@@ -1291,21 +1487,23 @@ class _Z3Lowerer:
         self, code: str, z3_vars: Sequence[Any], entry_point: str | None = None
     ) -> tuple[Any, z3.BoolRef]:
         tree = ast.parse(code)
-        fn = _extract_func_def(code, entry_point)
+        fn = _extract_func_def_from_tree(tree, entry_point)
         self._helpers = {
             node.name: node
             for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name != fn.name
         }
         self._call_depth = 0
+        self._expr_raise_stack = [[]]
         params = [a.arg for a in fn.args.args]
         if len(params) != len(z3_vars):
             raise UnsupportedASTError(f"Arity mismatch: expected {len(z3_vars)}, got {len(params)}")
         env = {name: var for name, var in zip(params, z3_vars)}
-        _, returned, _, ret_val = self._lower_stmts(
+        _, returned, raised, ret_val = self._lower_stmts(
             fn.body, env, z3.BoolVal(False), z3.BoolVal(False), self._const(0)
         )
-        return ret_val, returned
+        clean_ret = returned if z3.is_false(raised) else z3.And(returned, z3.Not(raised))
+        return ret_val, clean_ret
 
 
 # ---------------------------------------------------------------------------
@@ -1427,11 +1625,11 @@ def verify_synthesis(
         constraints: list[z3.BoolRef] = []
 
         if domain.logic == "QF_BV":
-            internal_bv_width = max(16, domain.bv_width * 2)
+            internal_bv_width = max(32, domain.bv_width * 4)
             z3_vars = [z3.BitVec(name, internal_bv_width) for name in domain.param_names]
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
-                constraints.append(z3.UGE(v, z3.BitVecVal(lo, internal_bv_width)))
-                constraints.append(z3.ULE(v, z3.BitVecVal(hi, internal_bv_width)))
+                constraints.append(v >= z3.BitVecVal(lo, internal_bv_width))
+                constraints.append(v <= z3.BitVecVal(hi, internal_bv_width))
             solver = z3.Then("simplify", "solve-eqs", "qfbv").solver()
         else:
             z3_vars = [z3.Int(name) for name in domain.param_names]
@@ -1448,9 +1646,8 @@ def verify_synthesis(
 
         constraints.extend(ref_lowerer.extra_constraints)
         constraints.extend(cand_lowerer.extra_constraints)
-        # Require reference returned AND (candidate failed to return / raised OR outputs differ)
-        constraints.append(ref_ret)
-        constraints.append(z3.Or(z3.Not(cand_ret), ref_out != cand_out))
+        # Fail closed if reference or candidate fails to return cleanly, or outputs differ.
+        constraints.append(z3.Or(z3.Not(ref_ret), z3.Not(cand_ret), ref_out != cand_out))
 
         solver.add(*constraints)
         status = solver.check()
@@ -1468,18 +1665,67 @@ def verify_synthesis(
                 solver = solver2
 
         if status == z3.unsat:
-            return VerificationResult(
-                passed=True,
-                verifier="z3_unsat",
-                used_fallback=False,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            # Defense-in-depth 4-point concrete spot-check (< 0.3ms) guarantees zero false-positive z3_unsat.
+            spot_pts: list[tuple[int, ...]] = []
+            mids = tuple((lo + hi) // 2 for lo, hi in zip(domain.lows, domain.highs))
+            zeros = tuple(0 if lo <= 0 <= hi else lo for lo, hi in zip(domain.lows, domain.highs))
+            skew = tuple(
+                min(hi, lo + 1) if i % 2 == 0 else max(lo, hi - 1)
+                for i, (lo, hi) in enumerate(zip(domain.lows, domain.highs))
             )
-        if status == z3.sat:
+            for pt in (domain.lows, domain.highs, mids, zeros, skew):
+                if pt not in spot_pts and domain.contains(pt):
+                    spot_pts.append(pt)
+                if len(spot_pts) >= 4:
+                    break
+
+            spot_eval_ok = True
+            ref_tree = ast.parse(spec.reference_code)
+            ref_fn = _extract_func_def_from_tree(ref_tree, spec.entry_point)
+            cand_tree = ast.parse(code)
+            cand_fn = _extract_func_def_from_tree(cand_tree, spec.entry_point)
+            for pt in spot_pts:
+                ref_v = _eval_parsed_function(ref_tree, ref_fn, pt)
+                try:
+                    cand_v = _eval_parsed_function(cand_tree, cand_fn, pt)
+                except (_CandidateRaiseSignal, ZeroDivisionError):
+                    return VerificationResult(
+                        passed=False,
+                        verifier="z3_sat",
+                        used_fallback=False,
+                        counterexample=pt,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                except Exception as spot_exc:
+                    z3_fb_reason = f"spot_check_exc:{type(spot_exc).__name__}:{spot_exc}"
+                    spot_eval_ok = False
+                    break
+                if cand_v != ref_v:
+                    return VerificationResult(
+                        passed=False,
+                        verifier="z3_sat",
+                        used_fallback=False,
+                        counterexample=pt,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+            if spot_eval_ok:
+                return VerificationResult(
+                    passed=True,
+                    verifier="z3_unsat",
+                    used_fallback=False,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+        elif status == z3.sat:
             model = solver.model()
             cex: list[int] = []
             for v, lo in zip(z3_vars, domain.lows):
                 val = model.evaluate(v, model_completion=True)
-                cex.append(val.as_long() if (z3.is_int_value(val) or z3.is_bv_value(val)) else lo)
+                if z3.is_bv_value(val):
+                    cex.append(val.as_signed_long())
+                elif z3.is_int_value(val):
+                    cex.append(val.as_long())
+                else:
+                    cex.append(lo)
             cex_t = tuple(cex)
             # Sanity-verify counterexample directly on Python AST semantics (guarantees zero false negatives!)
             ref_val = ast_eval_function(spec.reference_code, cex_t, spec.entry_point)

@@ -109,7 +109,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
     base_evals = [
         {
             "run_id": "base_qwen15b",
-            "gpu": "T4",
+            "gpu": "L4",
             "model_id": qwen15,
             "arm": "base_eval",
             "seed": 42,
@@ -120,7 +120,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         },
         {
             "run_id": "base_smollm3_3b",
-            "gpu": "T4",
+            "gpu": "L4",
             "model_id": smol3,
             "arm": "base_eval",
             "seed": 42,
@@ -295,7 +295,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
         },
     ]
 
-    # Block 3: Cross-Family SmolLM3-3B (/no_think + /system_override, LoRA r=32, H100)
+    # Block 3: Cross-Family SmolLM3-3B (/no_think + /system_override, LoRA r=32, A100)
     block3: list[dict[str, Any]] = []
     for arm, seeds in (
         ("forward_only", [42, 43]),
@@ -309,7 +309,7 @@ def _build_job_catalog(git_sha: str, max_completion_tokens: int = 384) -> dict[s
             block3.append(
                 {
                     "run_id": f"b3_smollm3_{arm}_s{s}",
-                    "gpu": "T4",
+                    "gpu": "A100",
                     "model_id": smol3,
                     "arm": arm,
                     "seed": s,

@@ -38,7 +38,6 @@ ALLOWED_IMPORTS = frozenset(
         "heapq",
         "itertools",
         "math",
-        "operator",
         "re",
         "string",
         "typing",
@@ -302,7 +301,17 @@ SAFE_BUILTINS = {
 
 
 def _emit(payload):
-    raw = json.dumps(payload, separators=(",", ":"))
+    try:
+        raw = json.dumps(payload, separators=(",", ":"))
+    except Exception as exc:
+        raw = json.dumps(
+            {
+                "ok": False,
+                "results": [],
+                "error": f"SerializationError: {type(exc).__name__}: {str(exc)[:200]}",
+            },
+            separators=(",", ":"),
+        )
     frame = f"{SENTINEL_PREFIX}{len(raw)}:{raw}\n".encode("utf-8")
     os.write(RESULT_FD, frame)
     os.close(RESULT_FD)
@@ -354,10 +363,15 @@ def main():
             # Ensure JSON-serializable primitive output
             if isinstance(val, tuple):
                 val = list(val)
-            out.append(val)
         except BaseException as exc:
             _emit({"ok": False, "results": [], "error": f"RuntimeError: {type(exc).__name__}: {exc}"})
             return
+        try:
+            json.dumps(val, separators=(",", ":"))
+        except Exception as exc:
+            _emit({"ok": False, "results": [], "error": f"SerializationError: {type(exc).__name__}: {exc}"})
+            return
+        out.append(val)
 
     _emit({"ok": True, "results": out, "error": None})
 

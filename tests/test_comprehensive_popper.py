@@ -1175,6 +1175,8 @@ def test_evaluate_z3spec_synthesis_and_falsification_batch_graders() -> None:
         "import ctypes\ndef f(x): return 1\n",
         "import pickle\ndef f(x): return 1\n",
         "import importlib\ndef f(x): return 1\n",
+        "import operator\ndef f(x): return operator.attrgetter('__class__.__base__.__subclasses__')(())\n",
+        "from operator import attrgetter\ndef f(x): return attrgetter('__class__')(x)\n",
         "from . import helper\ndef f(x): return 1\n",
         "import math as __m__\ndef f(x): return 1\n",
         "from math import __doc__\ndef f(x): return 1\n",
@@ -1563,10 +1565,17 @@ def test_z3spec_bundle_disjointness_family_balance_and_mutant_soundness(
 
 
 def test_pyrefute_bundle_disjointness_safety_and_schema(pyrefute_tasks: list[PyRefuteTask]) -> None:
-    """Verify PyRefute-600 bundle unique IDs, zero train/test AST overlap, AST safety, and vector schema."""
-    assert len(pyrefute_tasks) >= 400
+    """Verify PyRefute-600 bundle unique IDs, zero train/test AST & prompt overlap, AST safety, and vector schema."""
+    import re
+
+    assert len(pyrefute_tasks) == 483
+    assert sum(1 for t in pyrefute_tasks if t.split == "train") == 340
+    assert sum(1 for t in pyrefute_tasks if t.split == "test") == 143
+    assert sum(1 for t in pyrefute_tasks if t.source == "mbpp_disjoint") == 222
+    assert sum(1 for t in pyrefute_tasks if t.source == "leetcode") == 261
+    assert sum(1 for t in pyrefute_tasks if t.mutant_code is not None) == 318
     ids = [t.task_id for t in pyrefute_tasks]
-    assert len(set(ids)) == len(ids)
+    assert len(set(ids)) == len(ids) == 483
 
     train_ids = {t.task_id for t in pyrefute_tasks if t.split == "train"}
     test_ids = {t.task_id for t in pyrefute_tasks if t.split == "test"}
@@ -1579,10 +1588,19 @@ def test_pyrefute_bundle_disjointness_safety_and_schema(pyrefute_tasks: list[PyR
     assert lc_train_hashes.isdisjoint(lc_test_hashes), "LeetCode train/test AST hash leakage!"
     assert (lc_train_hashes | lc_test_hashes).isdisjoint(mbpp_hashes), "Cross-source AST hash leakage!"
 
-    # Upstream Google MBPP has 2 known duplicate pairs (mbpp_30/338 & mbpp_704/248); guard against regressions.
+    # Strict P1-4 invariant: EXACTLY 0 train<->test and 0 intra-split AST-hash or normalized-prompt duplicates.
     train_hashes = {t.ast_hash for t in pyrefute_tasks if t.split == "train"}
     test_hashes = {t.ast_hash for t in pyrefute_tasks if t.split == "test"}
-    assert len(train_hashes & test_hashes) <= 2
+    assert train_hashes.isdisjoint(test_hashes), "Train/test AST hash leakage!"
+    assert len({t.ast_hash for t in pyrefute_tasks}) == len(pyrefute_tasks), "Intra-split AST hash duplicate!"
+
+    def _norm_prompt(s: str) -> str:
+        return re.sub(r"\s+", " ", s.strip().lower())
+
+    train_prompts = {_norm_prompt(t.prompt) for t in pyrefute_tasks if t.split == "train"}
+    test_prompts = {_norm_prompt(t.prompt) for t in pyrefute_tasks if t.split == "test"}
+    assert train_prompts.isdisjoint(test_prompts), "Train/test normalized prompt overlap!"
+    assert len({_norm_prompt(t.prompt) for t in pyrefute_tasks}) == len(pyrefute_tasks), "Duplicate normalized prompt!"
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
