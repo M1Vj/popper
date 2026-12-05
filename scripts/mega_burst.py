@@ -159,8 +159,10 @@ def _is_compatible(job: dict) -> bool:
     if "Qwen3-4B" in model_id and _vram_gb < 22.0:
         return False
     # Reserve 100-step 3B/4B RLVR for A100/G4/H100 (on L4 3B takes ~135s/step -> only ~9 steps in 21m!);
-    # allow 3B base_eval on L4+ and 3B falsify_sft on T4/L4+.
-    if (not _is_fast_gpu) and ("SmolLM3" in model_id or "Qwen3-4B" in model_id) and arm not in ("base_eval", "falsify_sft"):
+    # allow 3B base_eval & 3B falsify_sft on L4+ ONLY (T4 takes ~35m just for 3B harvesting + eval!).
+    if (not _is_fast_gpu) and ("SmolLM3" in model_id or "Qwen3-4B" in model_id):
+        if arm in ("base_eval", "falsify_sft"):
+            return _is_l4_or_better
         return False
     return True
 
@@ -284,32 +286,23 @@ def _attribute_cu_to_new_manifests(
 
 
 def _is_t4_compatible_host(job: dict[str, Any]) -> bool:
-    arm = job.get("arm", "")
-    model_id = job.get("model_id", "")
-    if "Qwen3-4B" in model_id:
-        return False
-    if arm == "phase0_calibration":
-        return True
-    if arm == "base_eval":
-        return False
-    if not bool(job.get("use_lora", False)):
-        return False
-    if "SmolLM3" in model_id and arm != "falsify_sft":
-        return False
-    return True
+    # Reserve T4 strictly for Phase-0 calibration (~7 min on T4); all training & full base_eval need L4+!
+    return job.get("arm", "") == "phase0_calibration"
 
 
 def _is_manifest_complete(job: dict[str, Any]) -> bool:
-    """Return True only if verified manifest exists and reached >= 80% of target steps."""
+    """Return True only if verified manifest exists and completed actual training (>=80% steps or >=1 SFT epoch)."""
     mp = MANIFEST_DIR / _manifest_filename_for_job(job)
     if not mp.is_file():
         return False
     arm = job.get("arm", "")
-    if arm in ("phase0_calibration", "base_eval", "falsify_sft"):
+    if arm in ("phase0_calibration", "base_eval"):
         return True
-    target_steps = int(job.get("steps", 100))
     try:
         data = json.loads(mp.read_text(encoding="utf-8"))
+        if arm == "falsify_sft":
+            return len(data.get("metrics", {}).get("step_logs", [])) >= 1
+        target_steps = int(job.get("steps", 100))
         done = int(data.get("completed_steps", target_steps))
         return done >= int(0.8 * target_steps)
     except Exception:
