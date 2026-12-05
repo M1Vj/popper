@@ -1479,10 +1479,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     # Hardware-calibrated eval reserves (calibrated to live empirical T4/L4/A100 timings!)
     # so NO hardware tier ever overruns Colab's 2700s timeout, while ALWAYS preserving exact pass@32 (N=32)!
     if vram_gb >= 36.0:
-        # A100/G4/H100: full200 N=32 takes ~6-8 min
-        eval_reserve_sec = 360.0
-        full32_thresh_sec = 420.0
-        strat100_thresh_sec = 200.0
+        # A100/G4/H100 (measured live on A100-40GB: full200 N=32 ~35m [fits base_eval!], strat100 N=32 ~16m, mid60 N=32 ~9.5m)
+        eval_reserve_sec = 660.0
+        full32_thresh_sec = 2100.0
+        strat100_thresh_sec = 1050.0
     elif vram_gb < 22.0:
         # Tesla T4 (fp16): full200 N=32 takes ~54 min (> 45 min timeout!), so never attempt full200 on T4
         eval_reserve_sec = 900.0
