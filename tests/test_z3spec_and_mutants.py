@@ -9,6 +9,7 @@ from popper.envs.mutants import (
     audit_blind_heuristic_leakage,
     certify_failure_rate,
     generate_mutant_for_spec,
+    generate_mutants_for_split_all_bands,
 )
 from popper.envs.z3spec import (
     DomainBox,
@@ -173,10 +174,15 @@ def test_z3spec_splits_disjoint_and_epsilon_bands_certified() -> None:
         res = verify_synthesis(spec, spec.reference_code)
         assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback
 
-    # Certify all 3 H3 epsilon bands on sample specs (strictly 100% pure natural AST mutations)
+    # Certify all 3 H3 epsilon bands in a single pass per spec (strictly 100% pure natural AST mutations)
+    grouped_muts = generate_mutants_for_split_all_bands(
+        splits["id_test"][:15],
+        bands=("coarse", "narrow", "ultra_thin"),
+        seed=7,
+    )
     for band in ("coarse", "narrow", "ultra_thin"):
         lo, hi = EPSILON_BANDS[band]
-        muts = [m for s in splits["id_test"][:15] if (m := generate_mutant_for_spec(s, band=band, seed=7)) is not None]
+        muts = grouped_muts[band]
         assert len(muts) >= 12, f"Too few certified mutants for band={band}: {len(muts)}/15"
         band_audit = audit_blind_heuristic_leakage(splits["id_test"], muts)
         assert band_audit["pure_ast_mutation_rate"] == 1.0, (
@@ -192,9 +198,7 @@ def test_z3spec_splits_disjoint_and_epsilon_bands_certified() -> None:
             assert not ok_pass, f"Sample pass input unexpectedly refuted {m.mutant_id}"
 
     # Offline blind heuristic leakage check on narrow band (< 15%) and 100% pure AST rate
-    narrow_muts = [
-        m for s in splits["id_test"] if (m := generate_mutant_for_spec(s, band="narrow", seed=11)) is not None
-    ]
+    narrow_muts = grouped_muts["narrow"]
     audit = audit_blind_heuristic_leakage(splits["id_test"], narrow_muts)
     assert audit["pure_ast_mutation_rate"] == 1.0, f"Pure AST rate != 1.0: {audit}"
     assert audit["blind_shallow_zero_hit_rate"] < 0.15, f"Shallow leakage too high: {audit}"

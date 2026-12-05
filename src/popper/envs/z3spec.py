@@ -978,9 +978,12 @@ class _Z3Lowerer:
                 else:
                     merged_env[k] = z3.If(cond, self._as_val(vt), self._as_val(vf))
             elif k in env_t:
-                merged_env[k] = env_t[k]
+                # Only preserve single-branch definitions when the opposite branch unconditionally returned.
+                if z3.is_true(ret_f):
+                    merged_env[k] = env_t[k]
             else:
-                merged_env[k] = env_f[k]
+                if z3.is_true(ret_t):
+                    merged_env[k] = env_f[k]
         merged_ret = z3.If(cond, ret_t, ret_f)
         merged_val = z3.If(cond, self._as_val(val_t), self._as_val(val_f))
         return merged_env, merged_ret, merged_val

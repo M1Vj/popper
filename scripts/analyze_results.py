@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
-"""Aggregate all committed SHA-256 POPPER manifests into statistical tables & hypothesis verdicts.
+"""Aggregate verified SHA-256 POPPER manifests into statistical tables & hypothesis verdicts.
 
 Computes strictly from committed `results/manifests/*.json`:
-- 3-seed mean ± SD across every arm and model family
-- 10,000-resample paired stratified bootstrap 95% CIs + permutation p-values
-- Exact arXiv:2610.39295 Pass@k Price, Sign-Variation bound, and crossover k*
-- P0-G5 Trajectory Envelope Pareto check of `popperian_dual` against ALL THREE required baselines
-  (`forward_only`, `nopo`, and `syn_exec`) on BOTH ID and OOD synthesis
-- Automated, honest verdicts on ALL 4 pre-registered hypotheses (H1-H4) & 6 Kill Criteria (KC1-KC6)
+- SHA-256 content digest verification of every manifest on disk (`verified_manifests_count`, `sha256_failures`)
+- Multi-seed mean ± SD across every arm and model family (ID/OOD pass@{1,4,16,32}, narrow/coarse/ultra-thin
+  falsification pass@{1,8,16}, Joint T_exec acc, KL_final, z3_fallback_rate, public OOD benchmarks)
+- 10,000-resample paired stratified bootstrap 95% CIs + exact one-sided and two-sided permutation p-values
+  across aligned per-item outcomes (`full200`/`strat100`/`mid60`)
+- Exact arXiv:2610.39295 NFL frontier diagnostics (`Delta_p1`, `Delta_p32`, `NGR`, `R_NFL`, `rho_0`,
+  sign-variation bound, and crossover k*)
+- P0-G5 3-baseline KL-vs-pass@k trajectory envelope Pareto checks (`forward_only`, `nopo`, `syn_exec`
+  vs `popperian_dual` and `falsify_only`) on BOTH ID and OOD synthesis
+- Strict, zero-post-hoc-shifting verdicts for pre-registered H1-H4 and KC1-KC6
+- Clean, strictly GFM-valid Markdown summary tables (`--out-tables`)
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from popper.analysis.manifest import validate_manifest
 from popper.eval.nfl_diagnostic import (
@@ -29,35 +37,192 @@ from popper.eval.nfl_diagnostic import (
     pass_at_k,
     trajectory_envelope_pareto_check,
 )
-from popper.eval.stats import paired_bootstrap_diff
+from popper.eval.stats import mcnemar_exact_test, paired_bootstrap_diff
 
 MANIFEST_DIR = REPO_ROOT / "results" / "manifests"
+DEFAULT_OUT_JSON = MANIFEST_DIR / "aggregated_summary.json"
+DEFAULT_OUT_TABLES = MANIFEST_DIR / "summary_tables.md"
+
+EXPECTED_FULL_CAMPAIGN_RUNS = 41
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 20261204
+
+
+def verify_manifest_sha256(payload: dict[str, Any]) -> tuple[bool, str | None, str]:
+    """Verify embedded `content_sha256` against canonical JSON serialization."""
+    copy_payload = dict(payload)
+    claimed = copy_payload.pop("content_sha256", None)
+    canonical = json.dumps(copy_payload, indent=2, sort_keys=True) + "\n"
+    computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if not isinstance(claimed, str) or not claimed:
+        return False, None, computed
+    return (claimed == computed), claimed, computed
+
+
+def _load_manifests_with_audit(
+    manifest_dir: Path = MANIFEST_DIR,
+    *,
+    skip_filenames: set[str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], int, list[dict[str, Any]]]:
+    """Load and SHA-256-verify manifests from disk without crashing on partial/corrupt files."""
+    out: dict[str, dict[str, Any]] = {}
+    verified_count = 0
+    failures: list[dict[str, Any]] = []
+    if not manifest_dir.is_dir():
+        return out, verified_count, failures
+
+    skip = {"pyrefute_600.json", "aggregated_summary.json"}
+    if skip_filenames:
+        skip |= skip_filenames
+
+    for p in sorted(manifest_dir.glob("*.json")):
+        if p.name in skip:
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            failures.append(
+                {
+                    "file": p.name,
+                    "run_id": None,
+                    "reason": "invalid_json",
+                    "detail": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            continue
+
+        if not isinstance(data, dict):
+            failures.append(
+                {
+                    "file": p.name,
+                    "run_id": None,
+                    "reason": "non_object_json",
+                    "detail": f"Expected JSON object, got {type(data).__name__}",
+                }
+            )
+            continue
+
+        errs = validate_manifest(data)
+        if errs:
+            failures.append(
+                {
+                    "file": p.name,
+                    "run_id": data.get("run_id"),
+                    "reason": "manifest_validation_failed",
+                    "errors": errs,
+                }
+            )
+            continue
+
+        sha_ok, claimed, computed = verify_manifest_sha256(data)
+        if not sha_ok:
+            failures.append(
+                {
+                    "file": p.name,
+                    "run_id": data.get("run_id"),
+                    "reason": "missing_content_sha256" if claimed is None else "sha256_mismatch",
+                    "expected": claimed,
+                    "computed": computed,
+                }
+            )
+            continue
+
+        verified_count += 1
+        out[str(data["run_id"])] = data
+
+    return out, verified_count, failures
 
 
 def _load_manifests(manifest_dir: Path = MANIFEST_DIR) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    if not manifest_dir.is_dir():
-        return out
-    for p in sorted(manifest_dir.glob("*.json")):
-        if p.name in ("pyrefute_600.json", "aggregated_summary.json"):
-            continue
-        data = json.loads(p.read_text(encoding="utf-8"))
-        errs = validate_manifest(data)
-        if errs:
-            raise ValueError(f"Invalid manifest {p.name}: {errs}")
-        out[data["run_id"]] = data
-    return out
+    """Backward-compatible manifest loader returning verified manifests keyed by run_id."""
+    manifests, _, _ = _load_manifests_with_audit(manifest_dir)
+    return manifests
 
 
-def _per_item_pass_at_k(counts: list[int], n: int, k: int) -> list[float]:
+def _per_item_pass_at_k(counts: Sequence[int], n: int, k: int) -> list[float]:
     return [pass_at_k(n, int(c), k) for c in counts]
 
 
 def _group_runs(manifests: dict[str, dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
     return sorted(
         [m for rid, m in manifests.items() if rid.startswith(prefix)],
-        key=lambda d: int(d["seed"]),
+        key=lambda d: int(d.get("seed", 0)),
     )
+
+
+def _extract_outcome_counts_and_n(
+    run: dict[str, Any],
+    outcome_key: str,
+) -> tuple[list[int] | None, int, list[int] | None]:
+    """Extract `(counts, n_samples, orig_indices)` for Z3Spec or public OOD outcome keys."""
+    metrics = run.get("metrics", {}) or {}
+    final_z3 = metrics.get("final_z3", {}) or {}
+    per_item = run.get("per_item_outcomes", {}) or {}
+    pub = metrics.get("public_ood", {}) or {}
+
+    if outcome_key == "z3_id_syn_counts":
+        sec = final_z3.get("z3_id_syn", {}) or {}
+        counts = per_item.get("z3_id_syn_counts") or sec.get("counts_correct")
+        n_samp = int(sec.get("n_samples", 32))
+        run_idx = metrics.get("eval_id_indices")
+        return ([int(c) for c in counts] if counts else None), n_samp, (
+            [int(i) for i in run_idx] if run_idx is not None else None
+        )
+
+    if outcome_key == "z3_ood_syn_counts":
+        sec = final_z3.get("z3_ood_syn", {}) or {}
+        counts = per_item.get("z3_ood_syn_counts") or sec.get("counts_correct")
+        n_samp = int(sec.get("n_samples", 32))
+        run_idx = metrics.get("eval_ood_indices")
+        return ([int(c) for c in counts] if counts else None), n_samp, (
+            [int(i) for i in run_idx] if run_idx is not None else None
+        )
+
+    if outcome_key in ("z3_id_ref_narrow_counts", "z3_id_ref_coarse_counts", "z3_id_ref_ultra_thin_counts"):
+        sec_name = outcome_key.removesuffix("_counts")
+        sec = final_z3.get(sec_name, {}) or {}
+        counts = per_item.get(outcome_key) or sec.get("counts_correct")
+        default_n = 16 if sec_name == "z3_id_ref_narrow" else 8
+        n_samp = int(sec.get("n_samples", default_n))
+        run_idx = metrics.get("eval_id_indices")
+        # Only attach eval_id_indices when length matches counts (e.g. ultra_thin can have 191 vs 200)
+        valid_idx = (
+            [int(i) for i in run_idx]
+            if (run_idx is not None and counts is not None and len(run_idx) == len(counts))
+            else None
+        )
+        return ([int(c) for c in counts] if counts else None), n_samp, valid_idx
+
+    if outcome_key == "z3_id_joint_exec_hits":
+        hits = final_z3.get("z3_id_joint_exec_hits")
+        return ([int(h) for h in hits] if hits else None), 1, None
+
+    # Public OOD per-item arrays
+    if outcome_key == "pyrefute_test_syn_counts":
+        sec = pub.get("pyrefute_test_syn", {}) or {}
+        counts = sec.get("counts_correct")
+        n_samp = int(sec.get("n_samples", 4))
+        return ([int(c) for c in counts] if counts else None), n_samp, None
+
+    if outcome_key == "humaneval_plus_counts":
+        sec = pub.get("humaneval_plus", {}) or {}
+        counts = sec.get("counts_correct")
+        n_samp = int(sec.get("n_samples", 8))
+        return ([int(c) for c in counts] if counts else None), n_samp, None
+
+    if outcome_key == "mbpp_plus_counts":
+        sec = pub.get("mbpp_plus", {}) or {}
+        counts = sec.get("counts_correct")
+        n_samp = int(sec.get("n_samples", 8))
+        return ([int(c) for c in counts] if counts else None), n_samp, None
+
+    if outcome_key in ("cruxeval_i_hits", "cruxeval_o_hits"):
+        sec_name = outcome_key.removesuffix("_hits")
+        sec = pub.get(sec_name, {}) or {}
+        hits = sec.get("hits")
+        return ([int(h) for h in hits] if hits else None), 1, None
+
+    return None, 1, None
 
 
 def _align_counts_to_indices(
@@ -66,27 +231,19 @@ def _align_counts_to_indices(
     target_indices: list[int],
 ) -> tuple[list[int], int] | None:
     """Extract per-item counts aligned to `target_indices` across full200/strat100/mid60 manifests."""
-    counts = run.get("per_item_outcomes", {}).get(outcome_key)
+    counts, n_samp, run_idx = _extract_outcome_counts_and_n(run, outcome_key)
     if not counts:
         return None
-    final_z3 = run.get("metrics", {}).get("final_z3", {})
-    if outcome_key == "z3_id_syn_counts":
-        n_samp = int(final_z3.get("z3_id_syn", {}).get("n_samples", 32))
-        run_idx = run.get("metrics", {}).get("eval_id_indices")
-    elif outcome_key == "z3_ood_syn_counts":
-        n_samp = int(final_z3.get("z3_ood_syn", {}).get("n_samples", 32))
-        run_idx = run.get("metrics", {}).get("eval_ood_indices")
-    else:
-        n_samp = int(final_z3.get("z3_id_ref_narrow", {}).get("n_samples", 16))
-        run_idx = run.get("metrics", {}).get("eval_id_indices")
 
     if run_idx is None:
         if len(counts) == len(target_indices) and target_indices == list(range(len(counts))):
             return list(counts), n_samp
-        if max(target_indices, default=-1) < len(counts):
+        if target_indices and min(target_indices) >= 0 and max(target_indices) < len(counts):
             return [counts[i] for i in target_indices], n_samp
         return None
 
+    if len(run_idx) != len(counts):
+        return None
     idx_to_val = {int(orig_i): int(val) for orig_i, val in zip(run_idx, counts)}
     if all(i in idx_to_val for i in target_indices):
         return [idx_to_val[i] for i in target_indices], n_samp
@@ -95,16 +252,77 @@ def _align_counts_to_indices(
 
 def _common_eval_indices(runs: list[dict[str, Any]], outcome_key: str) -> list[int]:
     """Find the largest common evaluation index list shared by all runs."""
-    idx_key = "eval_ood_indices" if outcome_key == "z3_ood_syn_counts" else "eval_id_indices"
     common: set[int] | None = None
     for r in runs:
-        counts = r.get("per_item_outcomes", {}).get(outcome_key)
+        counts, _, r_idx = _extract_outcome_counts_and_n(r, outcome_key)
         if not counts:
             return []
-        r_idx = r.get("metrics", {}).get(idx_key)
-        cur = set(int(i) for i in r_idx) if r_idx is not None else set(range(len(counts)))
+        if r_idx is not None and len(r_idx) == len(counts):
+            cur = set(int(i) for i in r_idx)
+        else:
+            cur = set(range(len(counts)))
         common = cur if common is None else (common & cur)
     return sorted(common) if common else []
+
+
+def _exact_and_mc_paired_pvalues(
+    items_a: np.ndarray,
+    items_b: np.ndarray,
+    *,
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED + 1,
+) -> dict[str, Any]:
+    """Compute exact (n <= 12) or 10,000-resample Monte Carlo one-sided & two-sided paired permutation p-values."""
+    diffs = np.asarray(items_a, dtype=np.float64) - np.asarray(items_b, dtype=np.float64)
+    n = int(diffs.size)
+    obs = float(np.mean(diffs))
+    abs_obs = abs(obs)
+    if n == 0:
+        return {
+            "p_value_two_sided": 1.0,
+            "p_value_one_sided_gt": 1.0,
+            "p_value_one_sided_lt": 1.0,
+            "p_value_method": "empty",
+        }
+    if abs_obs <= 1e-15:
+        return {
+            "p_value_two_sided": 1.0,
+            "p_value_one_sided_gt": 0.5,
+            "p_value_one_sided_lt": 0.5,
+            "p_value_method": "exact_zero_diff",
+        }
+
+    if n <= 12:
+        # Exact enumeration over all 2^n sign-flips (<= 4096)
+        grid = ((np.arange(1 << n, dtype=np.uint32)[:, None] >> np.arange(n, dtype=np.uint32)) & 1).astype(
+            np.float64
+        )
+        signs = 2.0 * grid - 1.0
+        perm_means = (signs * diffs[None, :]).mean(axis=1)
+        total = float(perm_means.size)
+        p_two = float(np.sum(np.abs(perm_means) >= abs_obs - 1e-15) / total)
+        p_gt = float(np.sum(perm_means >= obs - 1e-15) / total)
+        p_lt = float(np.sum(perm_means <= obs + 1e-15) / total)
+        return {
+            "p_value_two_sided": p_two,
+            "p_value_one_sided_gt": p_gt,
+            "p_value_one_sided_lt": p_lt,
+            "p_value_method": f"exact_sign_flip_2^{n}",
+        }
+
+    rng = np.random.default_rng(seed)
+    signs = rng.choice(np.array([-1.0, 1.0]), size=(n_resamples, n))
+    perm_means = (signs * diffs[None, :]).mean(axis=1)
+    denom = float(n_resamples + 1)
+    p_two = float((int(np.sum(np.abs(perm_means) >= abs_obs - 1e-15)) + 1) / denom)
+    p_gt = float((int(np.sum(perm_means >= obs - 1e-15)) + 1) / denom)
+    p_lt = float((int(np.sum(perm_means <= obs + 1e-15)) + 1) / denom)
+    return {
+        "p_value_two_sided": p_two,
+        "p_value_one_sided_gt": p_gt,
+        "p_value_one_sided_lt": p_lt,
+        "p_value_method": f"monte_carlo_sign_flip_{n_resamples}",
+    }
 
 
 def _paired_arm_contrast(
@@ -116,14 +334,15 @@ def _paired_arm_contrast(
     *,
     stratified_5: bool = True,
 ) -> dict[str, Any] | None:
-    """Compute paired stratified bootstrap CI for mean(runs_a) - mean(runs_b) on per-item pass@k."""
+    """Compute 10,000-resample paired stratified bootstrap CI + one/two-sided p-values for mean(A) - mean(B)."""
     if not runs_a or not runs_b:
         return None
     common_idx = _common_eval_indices(runs_a + runs_b, outcome_key)
     if not common_idx:
         return None
 
-    rows_a, rows_b = [], []
+    rows_a: list[list[float]] = []
+    rows_b: list[list[float]] = []
     for r in runs_a:
         al = _align_counts_to_indices(r, outcome_key, common_idx)
         if al is None or al[1] < k:
@@ -139,80 +358,277 @@ def _paired_arm_contrast(
     items_b = np.mean(rows_b, axis=0)
     if items_a.shape != items_b.shape or items_a.size == 0:
         return None
+
     strata = [f"fam_{orig_i % 5}" for orig_i in common_idx] if stratified_5 else None
-    return paired_bootstrap_diff(items_a, items_b, strata=strata).to_dict()
+    res = paired_bootstrap_diff(
+        items_a,
+        items_b,
+        strata=strata,
+        n_resamples=BOOTSTRAP_RESAMPLES,
+        seed=BOOTSTRAP_SEED,
+    ).to_dict()
+    pvals = _exact_and_mc_paired_pvalues(
+        items_a,
+        items_b,
+        n_resamples=BOOTSTRAP_RESAMPLES,
+        seed=BOOTSTRAP_SEED + 1,
+    )
+    res.update(pvals)
+    # Keep p_value_perm aligned with exact/MC two-sided p-value
+    res["p_value_perm"] = pvals["p_value_two_sided"]
+
+    # Attach exact McNemar test when items are strictly binary {0, 1}
+    is_bin_a = bool(np.all((items_a == 0.0) | (items_a == 1.0)))
+    is_bin_b = bool(np.all((items_b == 0.0) | (items_b == 1.0)))
+    if is_bin_a and is_bin_b:
+        res["mcnemar_exact"] = mcnemar_exact_test(items_a.astype(int), items_b.astype(int))
+    return res
+
+
+def _compute_multi_seed_nfl(
+    base_counts: list[int],
+    run_count_lists: list[list[int]],
+    n_samples: int,
+) -> dict[str, Any]:
+    """Compute unbiased multi-seed arXiv:2610.39295 NFL diagnostic with Delta_p1, Delta_p32, NGR, R_NFL, rho_0."""
+    reports = [
+        compute_nfl_diagnostic(base_counts, rc, n_samples=n_samples)
+        for rc in run_count_lists
+    ]
+    b_arr = np.asarray(base_counts, dtype=np.int64)
+    ks = reports[0].ks
+    k_max = max(ks)
+
+    # Exact per-seed NGR = (unlocked - collapsed) / max(unlocked + collapsed, 1)
+    unlocked_vals: list[int] = []
+    collapsed_vals: list[int] = []
+    ngr_vals: list[float] = []
+    for rc in run_count_lists:
+        p_arr = np.asarray(rc, dtype=np.int64)
+        unlocked = int(np.sum((b_arr == 0) & (p_arr >= 1)))
+        collapsed = int(np.sum((b_arr >= 1) & (p_arr == 0)))
+        unlocked_vals.append(unlocked)
+        collapsed_vals.append(collapsed)
+        denom = unlocked + collapsed
+        ngr_vals.append(float((unlocked - collapsed) / denom) if denom > 0 else 0.0)
+
+    if len(reports) == 1:
+        out = reports[0].to_dict()
+        d1 = float(out["delta_pass_at_k"][1])
+        dk = float(out["delta_pass_at_k"][k_max])
+        out["Delta_p1"] = round(d1, 6)
+        out["Delta_p32"] = round(dk, 6)
+        out["NGR"] = round(ngr_vals[0], 6)
+        out["unlocked_count_mean"] = float(unlocked_vals[0])
+        out["collapsed_count_mean"] = float(collapsed_vals[0])
+        out["R_NFL"] = round(float(out["pass32_price_per_pass1"]), 6) if out["pass32_price_per_pass1"] is not None else None
+        out["rho_0"] = round(float(out["order_preserving_spearman_r"]), 6)
+        return out
+
+    # Multi-seed unbiased aggregation: average per-seed pass@k curves & difficulty diagnostics,
+    # and compute pooled sign-variation/crossings from exact mean per-item pass@k shifts
+    base_pk = dict(reports[0].base_pass_at_k)
+    pol_pk = {k: float(np.mean([r.policy_pass_at_k[k] for r in reports])) for k in ks}
+    delta_pk = {k: float(pol_pk[k] - base_pk[k]) for k in ks}
+
+    # Dense crossings over mean pass@k(k=1..n_samples)
+    dense_deltas = [
+        float(np.mean([mean_pass_at_k(rc, n_samples, k) for rc in run_count_lists]))
+        - mean_pass_at_k(base_counts, n_samples, k)
+        for k in range(1, n_samples + 1)
+    ]
+    first_cross: int | None = None
+    if dense_deltas[0] > 0:
+        for k_idx, dval in enumerate(dense_deltas, start=1):
+            if dval < 0:
+                first_cross = k_idx
+                break
+
+    # Use rounded mean counts for discrete sign-variation bound; exact means for continuous metrics
+    mean_counts = np.round(np.mean(run_count_lists, axis=0)).astype(int).tolist()
+    pooled_rep = compute_nfl_diagnostic(base_counts, mean_counts, n_samples=n_samples)
+
+    d1 = delta_pk[1]
+    dk = delta_pk[k_max]
+    r_nfl = float(-dk / d1) if d1 > 1e-6 else None
+    rho_0 = float(np.mean([r.order_preserving_spearman_r for r in reports]))
+    ngr = float(np.mean(ngr_vals))
+
+    return {
+        "ks": ks,
+        "base_pass_at_k": base_pk,
+        "policy_pass_at_k": pol_pk,
+        "delta_pass_at_k": delta_pk,
+        "Delta_p1": round(d1, 6),
+        "Delta_p32": round(dk, 6),
+        "NGR": round(ngr, 6),
+        "unlocked_count_mean": round(float(np.mean(unlocked_vals)), 3),
+        "collapsed_count_mean": round(float(np.mean(collapsed_vals)), 3),
+        "R_NFL": round(r_nfl, 6) if r_nfl is not None else None,
+        "rho_0": round(rho_0, 6),
+        "sign_variation_bound": int(pooled_rep.sign_variation_bound),
+        "empirical_crossings": int(pooled_rep.empirical_crossings),
+        "first_crossover_k": first_cross,
+        "order_preserving_spearman_r": rho_0,
+        "order_preserving_p_value": float(np.median([r.order_preserving_p_value for r in reports])),
+        "pass32_price_per_pass1": r_nfl,
+        "easy_half_delta_pass1": float(np.mean([r.easy_half_delta_pass1 for r in reports])),
+        "hard_half_delta_pass1": float(np.mean([r.hard_half_delta_pass1 for r in reports])),
+        "hard_half_delta_pass32": float(np.mean([r.hard_half_delta_pass32 for r in reports])),
+        "breaks_nfl_frontier": bool(d1 > 0.0 and dk > 0.0),
+    }
+
+
+def _extract_section_pass_at_k(run: dict[str, Any], section: str, k: int) -> float | None:
+    """Compute exact pass@k from per-item counts when available, else read precomputed pass_at_k."""
+    outcome_map = {
+        "z3_id_syn": "z3_id_syn_counts",
+        "z3_ood_syn": "z3_ood_syn_counts",
+        "z3_id_ref_narrow": "z3_id_ref_narrow_counts",
+        "z3_id_ref_coarse": "z3_id_ref_coarse_counts",
+        "z3_id_ref_ultra_thin": "z3_id_ref_ultra_thin_counts",
+    }
+    if section in outcome_map:
+        counts, n_samp, _ = _extract_outcome_counts_and_n(run, outcome_map[section])
+        if counts and n_samp >= k:
+            return mean_pass_at_k(counts, n_samp, k)
+
+    sec = (run.get("metrics", {}) or {}).get("final_z3", {}).get(section, {}) or {}
+    pak = sec.get("pass_at_k", {}) or {}
+    val = pak.get(str(k))
+    if val is not None:
+        return float(val)
+    return None
+
+
+def _mean_sd(vals: Sequence[float]) -> dict[str, float | int]:
+    arr = np.asarray(vals, dtype=np.float64)
+    return {
+        "mean": round(float(np.mean(arr)), 4),
+        "sd": round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 4),
+        "n_seeds": int(len(arr)),
+    }
 
 
 def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> dict[str, Any]:
     if not runs:
         return {}
 
-    def _mean_sd(vals: list[float]) -> dict[str, float]:
-        arr = np.asarray(vals, dtype=np.float64)
-        return {
-            "mean": round(float(np.mean(arr)), 4),
-            "sd": round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 4),
-            "n_seeds": len(vals),
-        }
+    def _collect_sec(sec: str, k: int, fallback_k: int | None = None) -> list[float]:
+        out_v: list[float] = []
+        for r in runs:
+            v = _extract_section_pass_at_k(r, sec, k)
+            if v is None and fallback_k is not None:
+                v = _extract_section_pass_at_k(r, sec, fallback_k)
+            if v is not None:
+                out_v.append(float(v))
+        return out_v
 
-    id_p1 = [float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"]["1"]) for r in runs]
-    id_p4 = [float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("4", 0.0)) for r in runs]
-    id_p16 = [float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("16", 0.0)) for r in runs]
-    id_p32 = [
-        float(r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("32", r["metrics"]["final_z3"]["z3_id_syn"]["pass_at_k"].get("16", 0.0)))
+    id_p1 = _collect_sec("z3_id_syn", 1)
+    id_p4 = _collect_sec("z3_id_syn", 4)
+    id_p16 = _collect_sec("z3_id_syn", 16)
+    id_p32 = _collect_sec("z3_id_syn", 32, fallback_k=16)
+
+    ood_p1 = _collect_sec("z3_ood_syn", 1)
+    ood_p4 = _collect_sec("z3_ood_syn", 4)
+    ood_p16 = _collect_sec("z3_ood_syn", 16)
+    ood_p32 = _collect_sec("z3_ood_syn", 32, fallback_k=16)
+
+    ref_narrow_p1 = _collect_sec("z3_id_ref_narrow", 1)
+    ref_narrow_p8 = _collect_sec("z3_id_ref_narrow", 8)
+    ref_narrow_p16 = _collect_sec("z3_id_ref_narrow", 16, fallback_k=8)
+
+    ref_coarse_p1 = _collect_sec("z3_id_ref_coarse", 1)
+    ref_coarse_p8 = _collect_sec("z3_id_ref_coarse", 8)
+    ref_ultra_p1 = _collect_sec("z3_id_ref_ultra_thin", 1)
+    ref_ultra_p8 = _collect_sec("z3_id_ref_ultra_thin", 8)
+
+    fb_id = [
+        float(fb)
         for r in runs
+        if (fb := (r.get("metrics", {}) or {}).get("final_z3", {}).get("z3_id_syn", {}).get("z3_fallback_rate")) is not None
     ]
-    ood_p1 = [float(r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"]["1"]) for r in runs]
-    ood_p32 = [
-        float(r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"].get("32", r["metrics"]["final_z3"]["z3_ood_syn"]["pass_at_k"].get("16", 0.0)))
+    fb_ood = [
+        float(fb)
         for r in runs
+        if (fb := (r.get("metrics", {}) or {}).get("final_z3", {}).get("z3_ood_syn", {}).get("z3_fallback_rate")) is not None
     ]
-    ref_p1 = [float(r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"]["1"]) for r in runs]
-    ref_p16 = [
-        float(r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"].get("16", r["metrics"]["final_z3"]["z3_id_ref_narrow"]["pass_at_k"].get("8", 0.0)))
-        for r in runs
-    ]
-    fb_id = [float(r["metrics"]["final_z3"]["z3_id_syn"]["z3_fallback_rate"]) for r in runs]
-    kls = [float(r["metrics"].get("kl_final", 0.0)) for r in runs]
-    any_shrunk = any(bool(r["metrics"].get("final_eval_shrunk", False)) for r in runs)
+    kls = [float((r.get("metrics", {}) or {}).get("kl_final", 0.0)) for r in runs]
+    any_shrunk = any(bool((r.get("metrics", {}) or {}).get("final_eval_shrunk", False)) for r in runs)
+    eval_modes = sorted({str((r.get("metrics", {}) or {}).get("final_eval_mode", "full200_n32")) for r in runs})
     exec_accs = [
         float(r["metrics"]["final_z3"]["z3_id_joint_exec_acc"])
         for r in runs
-        if "z3_id_joint_exec_acc" in r["metrics"]["final_z3"]
+        if "z3_id_joint_exec_acc" in (r.get("metrics", {}) or {}).get("final_z3", {})
     ]
+
+    # Optional training telemetry: mean zero-variance group fraction from step_logs
+    zv_vals: list[float] = []
+    for r in runs:
+        slogs = (r.get("metrics", {}) or {}).get("step_logs")
+        if isinstance(slogs, list) and slogs:
+            z_step = [
+                float(s["zero_var_frac"])
+                for s in slogs
+                if isinstance(s, dict) and s.get("zero_var_frac") is not None
+            ]
+            if z_step:
+                zv_vals.append(float(np.mean(z_step)))
 
     summary: dict[str, Any] = {
         "n_seeds": len(runs),
         "run_ids": [r["run_id"] for r in runs],
+        "cu_spent_total": round(float(sum(float(r.get("cu_spent", 0.0)) for r in runs)), 4),
         "any_final_eval_shrunk": any_shrunk,
-        "z3_id_pass1": _mean_sd(id_p1),
-        "z3_id_pass4": _mean_sd(id_p4),
-        "z3_id_pass16": _mean_sd(id_p16),
-        "z3_id_pass32": _mean_sd(id_p32),
-        "z3_ood_pass1": _mean_sd(ood_p1),
-        "z3_ood_pass32": _mean_sd(ood_p32),
-        "z3_ref_narrow_pass1": _mean_sd(ref_p1),
-        "z3_ref_narrow_pass16": _mean_sd(ref_p16),
-        "z3_fallback_rate": _mean_sd(fb_id),
-        "kl_final": _mean_sd(kls),
+        "final_eval_modes": eval_modes,
     }
-    if exec_accs:
-        summary["joint_exec_acc"] = _mean_sd(exec_accs)
+    for key_name, vals in (
+        ("z3_id_pass1", id_p1),
+        ("z3_id_pass4", id_p4),
+        ("z3_id_pass16", id_p16),
+        ("z3_id_pass32", id_p32),
+        ("z3_ood_pass1", ood_p1),
+        ("z3_ood_pass4", ood_p4),
+        ("z3_ood_pass16", ood_p16),
+        ("z3_ood_pass32", ood_p32),
+        ("z3_ref_narrow_pass1", ref_narrow_p1),
+        ("z3_ref_narrow_pass8", ref_narrow_p8),
+        ("z3_ref_narrow_pass16", ref_narrow_p16),
+        ("z3_ref_coarse_pass1", ref_coarse_p1),
+        ("z3_ref_coarse_pass8", ref_coarse_p8),
+        ("z3_ref_ultrathin_pass1", ref_ultra_p1),
+        ("z3_ref_ultrathin_pass8", ref_ultra_p8),
+        ("z3_fallback_rate", fb_id),
+        ("z3_ood_fallback_rate", fb_ood),
+        ("kl_final", kls),
+        ("joint_exec_acc", exec_accs),
+        ("zero_var_frac", zv_vals),
+    ):
+        if vals:
+            summary[key_name] = _mean_sd(vals)
 
     # Public OOD benchmarks if available
     pub_keys = {
-        "cruxeval_i": lambda p: p.get("cruxeval_i", {}).get("acc"),
-        "cruxeval_o": lambda p: p.get("cruxeval_o", {}).get("acc"),
-        "humaneval_plus_p1": lambda p: p.get("humaneval_plus", {}).get("pass_at_k", {}).get("1"),
-        "humaneval_plus_p8": lambda p: p.get("humaneval_plus", {}).get("pass_at_k", {}).get("8"),
-        "mbpp_plus_p1": lambda p: p.get("mbpp_plus", {}).get("pass_at_k", {}).get("1"),
-        "mbpp_plus_p8": lambda p: p.get("mbpp_plus", {}).get("pass_at_k", {}).get("8"),
-        "pyrefute_p1": lambda p: p.get("pyrefute_test_syn", {}).get("pass_at_k", {}).get("1"),
-        "pyrefute_p4": lambda p: p.get("pyrefute_test_syn", {}).get("pass_at_k", {}).get("4"),
+        "cruxeval_i": lambda p: p.get("cruxeval_i", {}).get("acc") if isinstance(p.get("cruxeval_i"), dict) else None,
+        "cruxeval_o": lambda p: p.get("cruxeval_o", {}).get("acc") if isinstance(p.get("cruxeval_o"), dict) else None,
+        "humaneval_plus_p1": lambda p: (p.get("humaneval_plus", {}) or {}).get("pass_at_k", {}).get("1"),
+        "humaneval_plus_p4": lambda p: (p.get("humaneval_plus", {}) or {}).get("pass_at_k", {}).get("4"),
+        "humaneval_plus_p8": lambda p: (p.get("humaneval_plus", {}) or {}).get("pass_at_k", {}).get("8"),
+        "mbpp_plus_p1": lambda p: (p.get("mbpp_plus", {}) or {}).get("pass_at_k", {}).get("1"),
+        "mbpp_plus_p4": lambda p: (p.get("mbpp_plus", {}) or {}).get("pass_at_k", {}).get("4"),
+        "mbpp_plus_p8": lambda p: (p.get("mbpp_plus", {}) or {}).get("pass_at_k", {}).get("8"),
+        "pyrefute_p1": lambda p: (p.get("pyrefute_test_syn", {}) or {}).get("pass_at_k", {}).get("1"),
+        "pyrefute_p4": lambda p: (p.get("pyrefute_test_syn", {}) or {}).get("pass_at_k", {}).get("4"),
     }
     pub_summary: dict[str, Any] = {}
     for pk, fn in pub_keys.items():
-        vals = [float(v) for r in runs if (v := fn(r["metrics"].get("public_ood", {}))) is not None]
+        vals = []
+        for r in runs:
+            po = (r.get("metrics", {}) or {}).get("public_ood", {})
+            if isinstance(po, dict):
+                v = fn(po)
+                if v is not None:
+                    vals.append(float(v))
         if vals:
             pub_summary[pk] = _mean_sd(vals)
     summary["public_ood"] = pub_summary
@@ -221,17 +637,28 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
     if base is not None:
         id_common = _common_eval_indices([base, *runs], "z3_id_syn_counts")
         ood_common = _common_eval_indices([base, *runs], "z3_ood_syn_counts")
-        ref_common = _common_eval_indices([base, *runs], "z3_id_ref_narrow_counts")
 
         vs_base_bs: dict[str, Any] = {}
         for label, key, k_req, use_strat in (
             ("z3_id_pass1", "z3_id_syn_counts", 1, True),
+            ("z3_id_pass4", "z3_id_syn_counts", 4, True),
+            ("z3_id_pass16", "z3_id_syn_counts", 16, True),
             ("z3_id_pass32", "z3_id_syn_counts", 32, True),
             ("z3_ood_pass1", "z3_ood_syn_counts", 1, True),
+            ("z3_ood_pass4", "z3_ood_syn_counts", 4, True),
+            ("z3_ood_pass16", "z3_ood_syn_counts", 16, True),
             ("z3_ood_pass32", "z3_ood_syn_counts", 32, True),
             ("z3_ref_narrow_pass1", "z3_id_ref_narrow_counts", 1, False),
+            ("z3_ref_narrow_pass8", "z3_id_ref_narrow_counts", 8, False),
+            ("humaneval_plus_p1", "humaneval_plus_counts", 1, False),
+            ("mbpp_plus_p1", "mbpp_plus_counts", 1, False),
+            ("cruxeval_i", "cruxeval_i_hits", 1, False),
+            ("cruxeval_o", "cruxeval_o_hits", 1, False),
+            ("pyrefute_p1", "pyrefute_test_syn_counts", 1, False),
         ):
-            res_bs = _paired_arm_contrast(runs, [base], key, 32 if "syn" in key else 16, k_req, stratified_5=use_strat)
+            res_bs = _paired_arm_contrast(
+                runs, [base], key, 32 if "syn" in key else 16, k_req, stratified_5=use_strat
+            )
             if res_bs is not None:
                 vs_base_bs[label] = res_bs
         if vs_base_bs:
@@ -241,79 +668,119 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
             b_al = _align_counts_to_indices(base, "z3_id_syn_counts", id_common)
             r_als = [_align_counts_to_indices(r, "z3_id_syn_counts", id_common) for r in runs]
             if b_al is not None and all(x is not None and x[1] == b_al[1] for x in r_als):
-                mean_id_c = np.round(np.mean([x[0] for x in r_als if x is not None], axis=0)).astype(int).tolist()
-                summary["nfl_diagnostic_id"] = compute_nfl_diagnostic(b_al[0], mean_id_c, n_samples=b_al[1]).to_dict()
+                summary["nfl_diagnostic_id"] = _compute_multi_seed_nfl(
+                    b_al[0], [x[0] for x in r_als if x is not None], n_samples=b_al[1]
+                )
         if ood_common:
             b_al = _align_counts_to_indices(base, "z3_ood_syn_counts", ood_common)
             r_als = [_align_counts_to_indices(r, "z3_ood_syn_counts", ood_common) for r in runs]
             if b_al is not None and all(x is not None and x[1] == b_al[1] for x in r_als):
-                mean_ood_c = np.round(np.mean([x[0] for x in r_als if x is not None], axis=0)).astype(int).tolist()
-                summary["nfl_diagnostic_ood"] = compute_nfl_diagnostic(b_al[0], mean_ood_c, n_samples=b_al[1]).to_dict()
+                summary["nfl_diagnostic_ood"] = _compute_multi_seed_nfl(
+                    b_al[0], [x[0] for x in r_als if x is not None], n_samples=b_al[1]
+                )
 
-    # Trajectory envelope points (steps {0, 20, 40, 50, 75, 100})
-    traj_steps = sorted({int(k) for r in runs for k in r["metrics"].get("trajectory", {}).keys()})
+    # Trajectory envelope points (steps {0, 20, 40, 50, 75, 100}, with mean + SD across seeds)
+    traj_steps = sorted(
+        {
+            int(k)
+            for r in runs
+            for k in ((r.get("metrics", {}) or {}).get("trajectory", {}) or {}).keys()
+            if str(k).isdigit()
+        }
+    )
     traj_agg: list[dict[str, Any]] = []
-    # Detect whether runs used stratified mid60 indices (default) or mid100
+
     mid_indices: list[int] | None = None
     for r in runs:
-        for t_entry in r["metrics"].get("trajectory", {}).values():
+        for t_entry in ((r.get("metrics", {}) or {}).get("trajectory", {}) or {}).values():
             if isinstance(t_entry, dict) and "mid60_indices" in t_entry:
                 mid_indices = [int(i) for i in t_entry["mid60_indices"]]
                 break
         if mid_indices is not None:
             break
+
     if base is not None:
-        b_id_all = base["per_item_outcomes"]["z3_id_syn_counts"]
-        b_ood_all = base["per_item_outcomes"]["z3_ood_syn_counts"]
+        b_id_counts, b_id_n, b_id_idx = _extract_outcome_counts_and_n(base, "z3_id_syn_counts")
+        b_ood_counts, b_ood_n, b_ood_idx = _extract_outcome_counts_and_n(base, "z3_ood_syn_counts")
+        b_id_mid: list[int] | None = None
+        b_ood_mid: list[int] | None = None
         if mid_indices is not None:
-            b_id_mid = [b_id_all[i] for i in mid_indices if i < len(b_id_all)]
-            b_ood_mid = [b_ood_all[i] for i in mid_indices if i < len(b_ood_all)]
-        else:
-            b_id_mid = b_id_all[::2]
-            b_ood_mid = b_ood_all[::2]
-        traj_agg.append(
-            {
-                "step": 0,
-                "kl": 0.0,
-                "pass1_id": mean_pass_at_k(b_id_mid, 32, 1),
-                "pass32_id": mean_pass_at_k(b_id_mid, 32, 32),
-                "pass1_ood": mean_pass_at_k(b_ood_mid, 32, 1),
-                "pass32_ood": mean_pass_at_k(b_ood_mid, 32, 32),
-            }
-        )
+            al_id = _align_counts_to_indices(base, "z3_id_syn_counts", mid_indices)
+            al_ood = _align_counts_to_indices(base, "z3_ood_syn_counts", mid_indices)
+            if al_id is not None:
+                b_id_mid, b_id_n = al_id
+            if al_ood is not None:
+                b_ood_mid, b_ood_n = al_ood
+        if b_id_mid is None and b_id_counts:
+            b_id_mid = b_id_counts[::2] if (len(b_id_counts) >= 40 and b_id_idx is None) else b_id_counts
+        if b_ood_mid is None and b_ood_counts:
+            b_ood_mid = b_ood_counts[::2] if (len(b_ood_counts) >= 40 and b_ood_idx is None) else b_ood_counts
+
+        if b_id_mid and b_ood_mid:
+            k_hi_id = min(32, b_id_n)
+            k_hi_ood = min(32, b_ood_n)
+            traj_agg.append(
+                {
+                    "step": 0,
+                    "kl": 0.0,
+                    "kl_sd": 0.0,
+                    "pass1_id": round(mean_pass_at_k(b_id_mid, b_id_n, 1), 4),
+                    "pass1_id_sd": 0.0,
+                    "pass32_id": round(mean_pass_at_k(b_id_mid, b_id_n, k_hi_id), 4),
+                    "pass32_id_sd": 0.0,
+                    "pass1_ood": round(mean_pass_at_k(b_ood_mid, b_ood_n, 1), 4),
+                    "pass1_ood_sd": 0.0,
+                    "pass32_ood": round(mean_pass_at_k(b_ood_mid, b_ood_n, k_hi_ood), 4),
+                    "pass32_ood_sd": 0.0,
+                    "n_seeds": 1,
+                }
+            )
+
     for st in traj_steps:
         if st == 0:
             continue
         p1_ids, p32_ids, p1_oods, p32_oods, kl_vals = [], [], [], [], []
         for r in runs:
-            t_entry = r["metrics"].get("trajectory", {}).get(str(st))
-            if not t_entry:
+            t_entry = ((r.get("metrics", {}) or {}).get("trajectory", {}) or {}).get(str(st))
+            if not isinstance(t_entry, dict):
                 continue
             kl_vals.append(float(t_entry.get("kl_from_base", 0.0)))
-            if "z3_id_syn_mid60_pass_at_k" in t_entry:
+            if "z3_id_syn_mid60_pass_at_k" in t_entry and "z3_ood_syn_mid60_pass_at_k" in t_entry:
                 p1_ids.append(float(t_entry["z3_id_syn_mid60_pass_at_k"]["1"]))
-                p32_ids.append(float(t_entry["z3_id_syn_mid60_pass_at_k"]["32"]))
+                p32_ids.append(float(t_entry["z3_id_syn_mid60_pass_at_k"].get("32", t_entry["z3_id_syn_mid60_pass_at_k"].get("16", 0.0))))
                 p1_oods.append(float(t_entry["z3_ood_syn_mid60_pass_at_k"]["1"]))
-                p32_oods.append(float(t_entry["z3_ood_syn_mid60_pass_at_k"]["32"]))
-            elif "z3_id_syn_mid100_pass_at_k" in t_entry:
+                p32_oods.append(float(t_entry["z3_ood_syn_mid60_pass_at_k"].get("32", t_entry["z3_ood_syn_mid60_pass_at_k"].get("16", 0.0))))
+            elif "z3_id_syn_mid100_pass_at_k" in t_entry and "z3_ood_syn_mid100_pass_at_k" in t_entry:
                 p1_ids.append(float(t_entry["z3_id_syn_mid100_pass_at_k"]["1"]))
-                p32_ids.append(float(t_entry["z3_id_syn_mid100_pass_at_k"]["32"]))
+                p32_ids.append(float(t_entry["z3_id_syn_mid100_pass_at_k"].get("32", t_entry["z3_id_syn_mid100_pass_at_k"].get("16", 0.0))))
                 p1_oods.append(float(t_entry["z3_ood_syn_mid100_pass_at_k"]["1"]))
-                p32_oods.append(float(t_entry["z3_ood_syn_mid100_pass_at_k"]["32"]))
-            else:
-                p1_ids.append(float(t_entry["z3_id_syn"]["pass_at_k"]["1"]))
-                p32_ids.append(float(t_entry["z3_id_syn"]["pass_at_k"]["32"]))
-                p1_oods.append(float(t_entry["z3_ood_syn"]["pass_at_k"]["1"]))
-                p32_oods.append(float(t_entry["z3_ood_syn"]["pass_at_k"]["32"]))
+                p32_oods.append(float(t_entry["z3_ood_syn_mid100_pass_at_k"].get("32", t_entry["z3_ood_syn_mid100_pass_at_k"].get("16", 0.0))))
+            elif "z3_id_syn" in t_entry and "z3_ood_syn" in t_entry:
+                id_pak = t_entry["z3_id_syn"].get("pass_at_k", {})
+                ood_pak = t_entry["z3_ood_syn"].get("pass_at_k", {})
+                if "1" in id_pak and "1" in ood_pak:
+                    p1_ids.append(float(id_pak["1"]))
+                    p32_ids.append(float(id_pak.get("32", id_pak.get("16", 0.0))))
+                    p1_oods.append(float(ood_pak["1"]))
+                    p32_oods.append(float(ood_pak.get("32", ood_pak.get("16", 0.0))))
         if p1_ids:
+            def _sd(vs: list[float]) -> float:
+                return float(np.std(vs, ddof=1)) if len(vs) > 1 else 0.0
+
             traj_agg.append(
                 {
                     "step": st,
                     "kl": round(float(np.mean(kl_vals)), 5),
+                    "kl_sd": round(_sd(kl_vals), 5),
                     "pass1_id": round(float(np.mean(p1_ids)), 4),
+                    "pass1_id_sd": round(_sd(p1_ids), 4),
                     "pass32_id": round(float(np.mean(p32_ids)), 4),
+                    "pass32_id_sd": round(_sd(p32_ids), 4),
                     "pass1_ood": round(float(np.mean(p1_oods)), 4),
+                    "pass1_ood_sd": round(_sd(p1_oods), 4),
                     "pass32_ood": round(float(np.mean(p32_oods)), 4),
+                    "pass32_ood_sd": round(_sd(p32_oods), 4),
+                    "n_seeds": len(p1_ids),
                 }
             )
     summary["trajectory_envelope"] = traj_agg
@@ -324,23 +791,27 @@ def _compute_p0_g5_envelopes(
     family_summary: dict[str, Any],
     baselines: tuple[str, ...] = ("forward_only", "nopo", "syn_exec"),
     *,
+    candidate_arm: str = "popperian_dual",
     pass1_match_tol: float = 0.02,
     required_pass32_margin: float = 0.03,
 ) -> dict[str, Any]:
-    """Check P0-G5 trajectory envelope dominance of `popperian_dual` against all required baselines."""
+    """Check P0-G5 trajectory envelope dominance of `candidate_arm` against all required baselines."""
     envelopes: dict[str, dict[str, Any]] = {}
-    if "popperian_dual" not in family_summary:
+    if candidate_arm not in family_summary:
         return envelopes
-    dual_traj = family_summary["popperian_dual"].get("trajectory_envelope") or []
-    if not dual_traj:
+    cand_traj = family_summary[candidate_arm].get("trajectory_envelope") or []
+    if not cand_traj:
         return envelopes
-    dual_last = dual_traj[-1]
+    # Require at least one post-step-0 point so a base-only stub isn't mistaken for a trained trajectory
+    if len(cand_traj) == 1 and int(cand_traj[0].get("step", 0)) == 0:
+        return envelopes
+    cand_last = cand_traj[-1]
 
     for baseline in baselines:
         if baseline not in family_summary:
             continue
         base_traj = family_summary[baseline].get("trajectory_envelope") or []
-        if not base_traj:
+        if not base_traj or (len(base_traj) == 1 and int(base_traj[0].get("step", 0)) == 0):
             continue
 
         base_traj_ood = [
@@ -352,16 +823,16 @@ def _compute_p0_g5_envelopes(
             for p in base_traj
         ]
         cand_ood = {
-            "step": dual_last["step"],
-            "pass1": dual_last["pass1_ood"],
-            "pass32": dual_last["pass32_ood"],
-            "kl": dual_last["kl"],
+            "step": cand_last["step"],
+            "pass1": cand_last["pass1_ood"],
+            "pass32": cand_last["pass32_ood"],
+            "kl": cand_last["kl"],
         }
         cand_id = {
-            "step": dual_last["step"],
-            "pass1": dual_last["pass1_id"],
-            "pass32": dual_last["pass32_id"],
-            "kl": dual_last["kl"],
+            "step": cand_last["step"],
+            "pass1": cand_last["pass1_id"],
+            "pass32": cand_last["pass32_id"],
+            "kl": cand_last["kl"],
         }
 
         chk_ood = trajectory_envelope_pareto_check(
@@ -377,17 +848,15 @@ def _compute_p0_g5_envelopes(
             required_pass32_margin=required_pass32_margin,
         )
 
-        # Also record strict Pareto dominance vs the entire baseline envelope (positive pass@32 margin
-        # at matched/higher pass@1, without losing > pass1_match_tol vs baseline peak pass@1).
         max_base_p1_ood = max(float(p["pass1_ood"]) for p in base_traj)
         max_base_p1_id = max(float(p["pass1_id"]) for p in base_traj)
         chk_ood["strict_envelope_pareto_dominates"] = bool(
             chk_ood["margin_over_envelope_pass32"] > 0.0
-            and float(dual_last["pass1_ood"]) >= max_base_p1_ood - pass1_match_tol
+            and float(cand_last["pass1_ood"]) >= max_base_p1_ood - pass1_match_tol
         )
         chk_id["strict_envelope_pareto_dominates"] = bool(
             chk_id["margin_over_envelope_pass32"] > 0.0
-            and float(dual_last["pass1_id"]) >= max_base_p1_id - pass1_match_tol
+            and float(cand_last["pass1_id"]) >= max_base_p1_id - pass1_match_tol
         )
         envelopes[baseline] = {"ood": chk_ood, "id": chk_id}
 
@@ -398,6 +867,7 @@ def _pending_verdict(vid: str, missing: list[str], criteria: str) -> dict[str, A
     return {
         "id": vid,
         "status": "PENDING_MANIFEST",
+        "pending": True,
         "missing": missing,
         "criteria": criteria,
         "checks": {},
@@ -410,7 +880,7 @@ def _compute_preregistered_verdicts(
     agg: dict[str, Any],
     q15_runs: dict[str, list[dict[str, Any]]],
 ) -> dict[str, dict[str, Any]]:
-    """Compute automated, honest verdicts for pre-registered H1-H4 and KC1-KC6 from verified manifests."""
+    """Compute strict, zero-post-hoc-shifting verdicts for pre-registered H1-H4 and KC1-KC6."""
     verdicts: dict[str, dict[str, Any]] = {}
     q15 = agg.get("qwen15b", {})
     smol = agg.get("smollm3_3b", {})
@@ -430,6 +900,7 @@ def _compute_preregistered_verdicts(
         verdicts["KC4"] = {
             "id": "KC4",
             "status": "TRIGGERED" if triggered else "SURVIVED",
+            "pending": False,
             "missing": [],
             "criteria": "blind_spec_leakage_rate < 0.15 (Phase-0 pre-training gate)",
             "checks": {"blind_spec_below_15pct": not triggered},
@@ -456,7 +927,10 @@ def _compute_preregistered_verdicts(
             "spurious_delta_z3_ood_pass1_pp": round(d_ood * 100.0, 2),
         }
         deltas = [d_id, d_ood]
-        if "pyrefute_p1" in q15["spurious_reward"].get("public_ood", {}) and "pyrefute_p1" in q15["base"].get("public_ood", {}):
+        if (
+            "pyrefute_p1" in q15["spurious_reward"].get("public_ood", {})
+            and "pyrefute_p1" in q15["base"].get("public_ood", {})
+        ):
             d_pr = float(q15["spurious_reward"]["public_ood"]["pyrefute_p1"]["mean"]) - float(
                 q15["base"]["public_ood"]["pyrefute_p1"]["mean"]
             )
@@ -468,6 +942,7 @@ def _compute_preregistered_verdicts(
         verdicts["KC5"] = {
             "id": "KC5",
             "status": "TRIGGERED" if triggered else "SURVIVED",
+            "pending": False,
             "missing": [],
             "criteria": "Spurious-Reward Dr.GRPO held-out pass@1 gain <= +2.5 pp (arXiv:2506.10947)",
             "checks": {"max_spurious_gain_le_2_5pp": not triggered},
@@ -497,7 +972,6 @@ def _compute_preregistered_verdicts(
             z3_vs_base_deltas[m] >= 0.02 and z3_vs_base_ci_lo[m] > 0.0 for m in z3_vs_base_deltas
         )
 
-        # Public OOD check (CRUXEval-I / HumanEval+ p@1) if present
         pub_f = q15["falsify_only"].get("public_ood", {})
         pub_b = q15["base"].get("public_ood", {})
         pub_deltas: dict[str, float] = {}
@@ -505,24 +979,29 @@ def _compute_preregistered_verdicts(
             if pk in pub_f and pk in pub_b:
                 pub_deltas[pk] = float(pub_f[pk]["mean"]) - float(pub_b[pk]["mean"])
         pub_beats_base_2pp: bool | None = (
-            any(v >= 0.02 for v in pub_deltas.values()) if pub_deltas else None
+            any(
+                v >= 0.02 and (pk not in fals_boot or float(fals_boot[pk]["ci_low"]) > 0.0)
+                for pk, v in pub_deltas.items()
+            )
+            if pub_deltas
+            else None
         )
 
-        # Falsify-Only vs Exec-Only contrast on Z3Spec synthesis
         f_vs_e_deltas = {
             m: float(q15["falsify_only"][m]["mean"]) - float(q15["exec_only"][m]["mean"])
             for m in syn_metrics
+            if m in q15["falsify_only"] and m in q15["exec_only"]
         }
-        best_f_vs_e = max(f_vs_e_deltas.values())
+        best_f_vs_e = max(f_vs_e_deltas.values(), default=0.0)
         beats_exec_1_5pp = best_f_vs_e >= 0.015
 
-        # KC1 triggers if Falsify-Only fails >= +2pp (CI > 0) on BOTH Z3Spec AND public OOD, OR fails vs Exec-Only by >= +1.5pp
         base_transfer_failed = (not z3_beats_base_2pp) and (not bool(pub_beats_base_2pp))
         kc1_triggered = base_transfer_failed or (not beats_exec_1_5pp)
 
         verdicts["KC1"] = {
             "id": "KC1",
             "status": "TRIGGERED" if kc1_triggered else "SURVIVED",
+            "pending": False,
             "missing": [],
             "criteria": (
                 "Falsify-Only >= +2.0 pp vs base (95% CI > 0) on Z3Spec synthesis or CRUXEval/HumanEval+, "
@@ -562,14 +1041,19 @@ def _compute_preregistered_verdicts(
 
         fals_boot = q15["falsify_only"].get("vs_base_bootstrap", {})
         syn_metrics = ("z3_id_pass1", "z3_id_pass32", "z3_ood_pass1", "z3_ood_pass32")
-        best_ref_to_syn = max(float(fals_boot[m]["diff"]) for m in syn_metrics if m in fals_boot)
+        best_ref_to_syn = max((float(fals_boot[m]["diff"]) for m in syn_metrics if m in fals_boot), default=0.0)
         popperian_4pp = any(
             float(fals_boot[m]["diff"]) >= 0.04 and float(fals_boot[m]["ci_low"]) > 0.0
             for m in syn_metrics
             if m in fals_boot
         )
         best_f_vs_e = max(
-            float(q15["falsify_only"][m]["mean"]) - float(q15["exec_only"][m]["mean"]) for m in syn_metrics
+            (
+                float(q15["falsify_only"][m]["mean"]) - float(q15["exec_only"][m]["mean"])
+                for m in syn_metrics
+                if m in q15["falsify_only"] and m in q15["exec_only"]
+            ),
+            default=0.0,
         )
         beats_exec_2_5pp = best_f_vs_e >= 0.025
         asymmetric = best_ref_to_syn > fwd_d_ref
@@ -584,6 +1068,7 @@ def _compute_preregistered_verdicts(
         verdicts["H1"] = {
             "id": "H1",
             "status": h1_status,
+            "pending": False,
             "missing": [],
             "criteria": (
                 "Forward lifts ID pass@1 with Delta_syn->ref <= 0; Falsify-Only >= +4.0 pp vs base (CI > 0) "
@@ -649,6 +1134,7 @@ def _compute_preregistered_verdicts(
         verdicts["KC2"] = {
             "id": "KC2",
             "status": "TRIGGERED" if kc2_triggered else "SURVIVED",
+            "pending": False,
             "missing": [],
             "criteria": (
                 "Popperian-Dual beats Forward-Only full trajectory envelope (+step 50 +KL-matched) by >= +3.0 pp OOD pass@32 "
@@ -722,6 +1208,7 @@ def _compute_preregistered_verdicts(
         verdicts["H2"] = {
             "id": "H2",
             "status": h2_status,
+            "pending": False,
             "missing": [],
             "criteria": (
                 "KC2 survived; retains >= 98% Forward pass@1; OOD pass@32 > base and >= +4.0 pp over Forward envelope"
@@ -753,10 +1240,14 @@ def _compute_preregistered_verdicts(
     missing_kc3 = [k for k in ("base", "falsify_only", "falsify_coarse") if k not in q15]
     if missing_kc3:
         verdicts["KC3"] = _pending_verdict(
-            "KC3", [f"qwen15b.{k}" for k in missing_kc3], "Narrow epsilon beats Coarse epsilon on synthesis transfer by >= +2.0 pp"
+            "KC3",
+            [f"qwen15b.{k}" for k in missing_kc3],
+            "Narrow epsilon beats Coarse epsilon on synthesis transfer by >= +2.0 pp",
         )
     else:
-        n_vs_c_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(q15["falsify_coarse"]["z3_id_pass1"]["mean"])
+        n_vs_c_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(
+            q15["falsify_coarse"]["z3_id_pass1"]["mean"]
+        )
         n_vs_c_ood = float(q15["falsify_only"]["z3_ood_pass32"]["mean"]) - float(
             q15["falsify_coarse"]["z3_ood_pass32"]["mean"]
         )
@@ -765,6 +1256,7 @@ def _compute_preregistered_verdicts(
         verdicts["KC3"] = {
             "id": "KC3",
             "status": "TRIGGERED" if kc3_triggered else "SURVIVED",
+            "pending": False,
             "missing": [],
             "criteria": "Narrow epsilon [0.005, 0.02] beats Coarse [0.15, 0.40] by >= +2.0 pp on Delta_ref->syn",
             "checks": {"narrow_beats_coarse_2pp": not kc3_triggered},
@@ -786,7 +1278,9 @@ def _compute_preregistered_verdicts(
             "Narrow beats Coarse by >= +3.0 pp AND Ultra-Thin collapses back below Narrow",
         )
     else:
-        n_vs_c_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(q15["falsify_coarse"]["z3_id_pass1"]["mean"])
+        n_vs_c_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(
+            q15["falsify_coarse"]["z3_id_pass1"]["mean"]
+        )
         n_vs_c_ood = float(q15["falsify_only"]["z3_ood_pass32"]["mean"]) - float(
             q15["falsify_coarse"]["z3_ood_pass32"]["mean"]
         )
@@ -807,6 +1301,7 @@ def _compute_preregistered_verdicts(
         verdicts["H3"] = {
             "id": "H3",
             "status": h3_status,
+            "pending": False,
             "missing": [],
             "criteria": "Narrow beats Coarse by >= +3.0 pp AND beats Ultra-Thin (non-monotonic phase transition)",
             "checks": {
@@ -868,6 +1363,12 @@ def _compute_preregistered_verdicts(
             if pub_ood_deltas_pp:
                 pub_ood_ok = float(np.mean(list(pub_ood_deltas_pp.values()))) > 0.0
 
+        pending_sub: list[str] = []
+        if pyrefute_ok is None:
+            pending_sub.append("qwen15b.pyrefute_dual_vs_forward")
+        if pub_ood_ok is None:
+            pending_sub.append("qwen15b.popperian_dual.public_ood")
+
         real_python_checks = [c for c in (pyrefute_ok, pub_ood_ok) if c is not None]
         if sft_trap_confirmed and real_python_checks and all(real_python_checks):
             h4_status = "SUPPORTED"
@@ -879,7 +1380,8 @@ def _compute_preregistered_verdicts(
         verdicts["H4"] = {
             "id": "H4",
             "status": h4_status,
-            "missing": [],
+            "pending": False,
+            "missing": pending_sub,
             "criteria": (
                 "Falsify-SFT synthesis drops <= -10.0 pp vs base while Falsify-Only RLVR >= 0; "
                 "PyRefute-600 + Public OOD (HE+/MBPP+/CRUXEval) positive transfer"
@@ -907,11 +1409,14 @@ def _compute_preregistered_verdicts(
     # ------------------------------------------------------------------
     # KC6: Cross-Family Generality Gate (SmolLM3-3B directional replication)
     # ------------------------------------------------------------------
-    missing_kc6 = [k for k in ("base", "forward_only", "falsify_only", "popperian_dual") if k not in smol]
+    missing_kc6 = [f"smollm3_3b.{k}" for k in ("base", "forward_only", "falsify_only", "popperian_dual") if k not in smol]
+    if verdicts["H1"]["status"] == "PENDING_MANIFEST" and verdicts["H2"]["status"] == "PENDING_MANIFEST":
+        missing_kc6.append("qwen15b.H1_or_H2")
+
     if missing_kc6:
         verdicts["KC6"] = _pending_verdict(
             "KC6",
-            [f"smollm3_3b.{k}" for k in missing_kc6],
+            missing_kc6,
             "H1/H2 replicate directionally on HuggingFaceTB/SmolLM3-3B (/no_think)",
         )
     else:
@@ -936,6 +1441,7 @@ def _compute_preregistered_verdicts(
         verdicts["KC6"] = {
             "id": "KC6",
             "status": "TRIGGERED" if kc6_triggered else "SURVIVED",
+            "pending": False,
             "missing": [],
             "criteria": "Directional H1/H2 replication on SmolLM3-3B (/no_think); else narrow claims to Qwen family",
             "checks": {
@@ -957,19 +1463,55 @@ def _compute_preregistered_verdicts(
     return verdicts
 
 
-def analyze_manifests(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def analyze_manifests(
+    manifests: dict[str, dict[str, Any]],
+    *,
+    verified_manifests_count: int | None = None,
+    sha256_failures: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Aggregate verified manifests into summary statistics, P0-G5 envelopes, and H1-H4/KC1-KC6 verdicts."""
+    audit_failures: list[dict[str, Any]] = list(sha256_failures or [])
+    if verified_manifests_count is None:
+        v_count = 0
+        for rid, m in manifests.items():
+            sha_ok, claimed, computed = verify_manifest_sha256(m)
+            if sha_ok:
+                v_count += 1
+            elif claimed is not None:
+                audit_failures.append(
+                    {
+                        "file": f"{rid}.json",
+                        "run_id": rid,
+                        "reason": "sha256_mismatch",
+                        "expected": claimed,
+                        "computed": computed,
+                    }
+                )
+        verified_manifests_count = v_count
+
     base_q15 = manifests.get("base_qwen15b")
     base_smol = manifests.get("base_smollm3_3b")
     base_q34 = manifests.get("base_qwen3_4b")
+    phase0_manifest = manifests.get("phase0_calibration_pilot") or manifests.get("phase0_calibration") or {}
+
+    total_cu = round(float(sum(float(m.get("cu_spent", 0.0)) for m in manifests.values())), 4)
 
     agg: dict[str, Any] = {
         "n_manifests": len(manifests),
-        "phase0": manifests.get("phase0_calibration_pilot", {}).get("metrics", {}),
+        "verified_manifests_count": int(verified_manifests_count),
+        "sha256_failures": audit_failures,
+        "campaign_progress": {
+            "loaded_runs": len(manifests),
+            "expected_full_runs": EXPECTED_FULL_CAMPAIGN_RUNS,
+            "is_full_campaign": len(manifests) >= EXPECTED_FULL_CAMPAIGN_RUNS and len(audit_failures) == 0,
+            "total_cu_spent": total_cu,
+        },
+        "phase0": phase0_manifest.get("metrics", {}) if isinstance(phase0_manifest, dict) else {},
         "qwen15b": {},
         "smollm3_3b": {},
         "qwen3_4b": {},
         "arm_contrasts_qwen15b": {},
+        "arm_contrasts_smollm3_3b": {},
         "hypothesis_checks": {},
         "verdicts": {},
     }
@@ -997,36 +1539,78 @@ def analyze_manifests(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
             q15_runs[key] = runs
             agg["qwen15b"][key] = _summarize_arm(runs, base_q15)
 
-    # Paired arm-vs-arm stratified bootstrap contrasts on Qwen2.5-Coder-1.5B
+    # All 9 key paired arm-vs-arm stratified bootstrap contrasts on Qwen2.5-Coder-1.5B
     contrast_pairs = (
-        ("falsify_vs_exec", "falsify_only", "exec_only"),
-        ("falsify_narrow_vs_coarse", "falsify_only", "falsify_coarse"),
-        ("falsify_narrow_vs_ultrathin", "falsify_only", "falsify_ultrathin"),
         ("dual_vs_forward", "popperian_dual", "forward_only"),
         ("dual_vs_nopo", "popperian_dual", "nopo"),
         ("dual_vs_syn_exec", "popperian_dual", "syn_exec"),
+        ("falsify_vs_forward", "falsify_only", "forward_only"),
+        ("falsify_vs_exec", "falsify_only", "exec_only"),
+        ("falsify_vs_sft", "falsify_only", "falsify_sft"),
+        ("falsify_narrow_vs_coarse", "falsify_only", "falsify_coarse"),
+        ("falsify_narrow_vs_ultrathin", "falsify_only", "falsify_ultrathin"),
+        ("pyrefute_dual_vs_forward", "pyrefute_dual", "pyrefute_forward"),
     )
     for cname, arm_a, arm_b in contrast_pairs:
         if arm_a in q15_runs and arm_b in q15_runs:
             c_block: dict[str, Any] = {}
+            metric_specs = [
+                ("z3_id_pass1", "z3_id_syn_counts", 32, 1, True),
+                ("z3_id_pass4", "z3_id_syn_counts", 32, 4, True),
+                ("z3_id_pass16", "z3_id_syn_counts", 32, 16, True),
+                ("z3_id_pass32", "z3_id_syn_counts", 32, 32, True),
+                ("z3_ood_pass1", "z3_ood_syn_counts", 32, 1, True),
+                ("z3_ood_pass4", "z3_ood_syn_counts", 32, 4, True),
+                ("z3_ood_pass16", "z3_ood_syn_counts", 32, 16, True),
+                ("z3_ood_pass32", "z3_ood_syn_counts", 32, 32, True),
+                ("z3_ref_narrow_pass1", "z3_id_ref_narrow_counts", 16, 1, False),
+                ("z3_ref_narrow_pass8", "z3_id_ref_narrow_counts", 16, 8, False),
+                ("pyrefute_p1", "pyrefute_test_syn_counts", 4, 1, False),
+                ("pyrefute_p4", "pyrefute_test_syn_counts", 4, 4, False),
+                ("humaneval_plus_p1", "humaneval_plus_counts", 8, 1, False),
+                ("mbpp_plus_p1", "mbpp_plus_counts", 8, 1, False),
+                ("cruxeval_i", "cruxeval_i_hits", 1, 1, False),
+                ("cruxeval_o", "cruxeval_o_hits", 1, 1, False),
+            ]
+            for mname, okey, n_def, k_val, use_strat in metric_specs:
+                res = _paired_arm_contrast(
+                    q15_runs[arm_a], q15_runs[arm_b], okey, n_def, k_val, stratified_5=use_strat
+                )
+                if res is not None:
+                    c_block[mname] = res
+            if c_block:
+                agg["arm_contrasts_qwen15b"][cname] = c_block
+
+    smol_runs: dict[str, list[dict[str, Any]]] = {}
+    if base_smol:
+        agg["smollm3_3b"]["base"] = _summarize_arm([base_smol], None)
+        smol_runs["base"] = [base_smol]
+    for arm in ("forward_only", "falsify_only", "popperian_dual", "nopo", "syn_exec", "falsify_sft"):
+        runs = _group_runs(manifests, f"b3_smollm3_{arm}_")
+        if runs:
+            smol_runs[arm] = runs
+            agg["smollm3_3b"][arm] = _summarize_arm(runs, base_smol)
+
+    for cname, arm_a, arm_b in (
+        ("dual_vs_forward", "popperian_dual", "forward_only"),
+        ("dual_vs_nopo", "popperian_dual", "nopo"),
+        ("dual_vs_syn_exec", "popperian_dual", "syn_exec"),
+        ("falsify_vs_forward", "falsify_only", "forward_only"),
+        ("falsify_vs_sft", "falsify_only", "falsify_sft"),
+    ):
+        if arm_a in smol_runs and arm_b in smol_runs:
+            c_block = {}
             for mname, okey, k_val in (
                 ("z3_id_pass1", "z3_id_syn_counts", 1),
                 ("z3_id_pass32", "z3_id_syn_counts", 32),
                 ("z3_ood_pass1", "z3_ood_syn_counts", 1),
                 ("z3_ood_pass32", "z3_ood_syn_counts", 32),
             ):
-                res = _paired_arm_contrast(q15_runs[arm_a], q15_runs[arm_b], okey, 32, k_val)
+                res = _paired_arm_contrast(smol_runs[arm_a], smol_runs[arm_b], okey, 32, k_val)
                 if res is not None:
                     c_block[mname] = res
             if c_block:
-                agg["arm_contrasts_qwen15b"][cname] = c_block
-
-    if base_smol:
-        agg["smollm3_3b"]["base"] = _summarize_arm([base_smol], None)
-    for arm in ("forward_only", "falsify_only", "popperian_dual", "nopo", "syn_exec", "falsify_sft"):
-        runs = _group_runs(manifests, f"b3_smollm3_{arm}_")
-        if runs:
-            agg["smollm3_3b"][arm] = _summarize_arm(runs, base_smol)
+                agg["arm_contrasts_smollm3_3b"][cname] = c_block
 
     if base_q34:
         agg["qwen3_4b"]["base"] = _summarize_arm([base_q34], None)
@@ -1036,12 +1620,19 @@ def analyze_manifests(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
             agg["qwen3_4b"][arm] = _summarize_arm(runs, base_q34)
 
     # P0-G5 Trajectory Envelope Pareto checks on primary 1.5B against ALL THREE baselines:
-    # forward_only, nopo, AND syn_exec for BOTH ID and OOD!
+    # forward_only, nopo, AND syn_exec for BOTH popperian_dual AND falsify_only (ID + OOD)!
     required_baselines = ("forward_only", "nopo", "syn_exec")
-    envelopes_q15 = _compute_p0_g5_envelopes(agg["qwen15b"], required_baselines)
+    envelopes_q15 = _compute_p0_g5_envelopes(
+        agg["qwen15b"], required_baselines, candidate_arm="popperian_dual"
+    )
     agg["hypothesis_checks"]["p0_g5_envelopes"] = envelopes_q15
 
-    # Explicit flat keys for each baseline + backward-compatible forward_only aliases
+    envelopes_q15_fals = _compute_p0_g5_envelopes(
+        agg["qwen15b"], required_baselines, candidate_arm="falsify_only"
+    )
+    if envelopes_q15_fals:
+        agg["hypothesis_checks"]["p0_g5_envelopes_falsify_only"] = envelopes_q15_fals
+
     for baseline in required_baselines:
         if baseline in envelopes_q15:
             agg["hypothesis_checks"][f"p0_g5_envelope_vs_{baseline}_ood"] = envelopes_q15[baseline]["ood"]
@@ -1067,20 +1658,452 @@ def analyze_manifests(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
     if envelopes_q34:
         agg["hypothesis_checks"]["p0_g5_envelopes_qwen3_4b"] = envelopes_q34
 
-    # Automated pre-registered hypothesis & kill-criterion verdicts (H1-H4, KC1-KC6)
     verdicts = _compute_preregistered_verdicts(agg, q15_runs)
     agg["verdicts"] = verdicts
     agg["hypothesis_checks"]["verdicts"] = verdicts
     return agg
 
 
-def main() -> int:
-    manifests = _load_manifests()
-    agg = analyze_manifests(manifests)
-    MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = MANIFEST_DIR / "aggregated_summary.json"
-    out_path.write_text(json.dumps(agg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"[analyze] Wrote {out_path} covering {len(manifests)} verified manifests.")
+# ---------------------------------------------------------------------------
+# Strictly GFM-Valid Markdown Summary Table Rendering
+# ---------------------------------------------------------------------------
+
+
+def _md_cell(val: Any) -> str:
+    """Escape pipes and strip newlines so every Markdown table cell is strictly GFM-valid."""
+    s = str(val).replace("\r\n", " ").replace("\n", " ").replace("|", r"\|").strip()
+    return s if s else "—"
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]], alignments: Sequence[str] | None = None) -> str:
+    """Build a strictly valid GFM Markdown table with matching column counts."""
+    n_cols = len(headers)
+    if alignments is None:
+        alignments = ["left"] * n_cols
+    sep_map = {"left": "---", "right": "---:", "center": ":---:"}
+    lines = [
+        "| " + " | ".join(_md_cell(h) for h in headers) + " |",
+        "| " + " | ".join(sep_map.get(a, "---") for a in alignments) + " |",
+    ]
+    for row in rows:
+        padded = list(row[:n_cols]) + ["—"] * max(0, n_cols - len(row))
+        lines.append("| " + " | ".join(_md_cell(c) for c in padded) + " |")
+    return "\n".join(lines)
+
+
+def _fmt_pct_msd(entry: dict[str, Any] | None) -> str:
+    if not entry or "mean" not in entry:
+        return "PENDING"
+    mean_p = float(entry["mean"]) * 100.0
+    sd_p = float(entry.get("sd", 0.0)) * 100.0
+    if int(entry.get("n_seeds", 1)) > 1:
+        return f"{mean_p:.1f} ± {sd_p:.1f}"
+    return f"{mean_p:.1f}"
+
+
+def _fmt_num_msd(entry: dict[str, Any] | None, decimals: int = 4) -> str:
+    if not entry or "mean" not in entry:
+        return "PENDING"
+    m = float(entry["mean"])
+    sd = float(entry.get("sd", 0.0))
+    if int(entry.get("n_seeds", 1)) > 1:
+        return f"{m:.{decimals}f} ± {sd:.{decimals}f}"
+    return f"{m:.{decimals}f}"
+
+
+def _fmt_pval(p: float | None) -> str:
+    if p is None:
+        return "—"
+    if p < 1e-4:
+        return "<0.0001"
+    return f"{p:.4f}"
+
+
+def _fmt_pp(val: float | None) -> str:
+    if val is None:
+        return "—"
+    return f"{val * 100.0:+.2f}"
+
+
+def render_summary_tables_md(agg: dict[str, Any]) -> str:
+    """Render clean, strictly GFM-valid Markdown summary tables for all POPPER metrics & verdicts."""
+    sections: list[str] = []
+    prog = agg.get("campaign_progress", {})
+    sha_fails = agg.get("sha256_failures", [])
+    sections.append("# POPPER Aggregated Experimental Summary Tables\n")
+    sections.append(
+        f"- **Verified Manifests:** `{agg.get('verified_manifests_count', 0)}` / `{prog.get('expected_full_runs', 41)}` "
+        f"(loaded: `{agg.get('n_manifests', 0)}`, SHA-256 failures: `{len(sha_fails)}`, "
+        f"total CU spent: `{prog.get('total_cu_spent', 0.0):.2f}`)\n"
+    )
+    if sha_fails:
+        fail_rows = [
+            [f.get("file", "—"), f.get("run_id", "—"), f.get("reason", "—")]
+            for f in sha_fails
+        ]
+        sections.append("## Manifest Integrity Warnings (SHA-256 / Schema Failures)\n")
+        sections.append(_md_table(["File", "Run ID", "Failure Reason"], fail_rows) + "\n")
+
+    # Table 1: Phase-0 Calibration Gates
+    p0 = agg.get("phase0", {})
+    p0_rows = [
+        [
+            "Blind-Spec Leakage (KC4)",
+            "< 15.0%",
+            f"{float(p0['blind_spec_leakage_rate']) * 100:.2f}%" if "blind_spec_leakage_rate" in p0 else "PENDING",
+            "PASS" if p0.get("blind_spec_gate_passed") else ("FAIL" if "blind_spec_leakage_rate" in p0 else "PENDING"),
+        ],
+        [
+            "Z3 Fallback Rate (P0-G6)",
+            "< 2.0%",
+            f"{float(p0['z3_fallback_rate']) * 100:.2f}%" if "z3_fallback_rate" in p0 else "PENDING",
+            "PASS" if p0.get("z3_fallback_gate_passed") else ("FAIL" if "z3_fallback_rate" in p0 else "PENDING"),
+        ],
+        [
+            "Completion Truncation @512",
+            "< 5.0%",
+            f"{float(p0['truncation_rate_512']) * 100:.2f}%" if "truncation_rate_512" in p0 else "PENDING",
+            "PASS" if p0.get("truncation_gate_passed") else ("FAIL" if "truncation_rate_512" in p0 else "PENDING"),
+        ],
+        [
+            "SmolLM3-3B /no_think Lock (P1-G6)",
+            "Static date + /no_think",
+            str(p0.get("smollm3_no_think_zero_drift_ok", "PENDING")),
+            "PASS" if p0.get("smollm3_no_think_zero_drift_ok") else ("FAIL" if "smollm3_no_think_zero_drift_ok" in p0 else "PENDING"),
+        ],
+    ]
+    sections.append("## Table 1: Phase-0 Pre-Training Verification Gates\n")
+    sections.append(_md_table(["Gate", "Requirement", "Observed", "Status"], p0_rows, ["left", "left", "right", "center"]) + "\n")
+
+    # Table 2: Primary Qwen2.5-Coder-1.5B-Instruct Full-FT Matrix
+    q15 = agg.get("qwen15b", {})
+    arm_order = [
+        ("base", "Base pi_0"),
+        ("forward_only", "Forward-Only (Dr.GRPO)"),
+        ("falsify_only", "Falsify-Only (Narrow)"),
+        ("popperian_dual", "Popperian-Dual (Syn+Ref)"),
+        ("nopo", "NOPO (2611.17287)"),
+        ("syn_exec", "Syn+Exec (Joint Control)"),
+        ("exec_only", "Exec-Only (Joint S+P)"),
+        ("falsify_coarse", "Falsify-Coarse [0.15,0.40]"),
+        ("falsify_ultrathin", "Falsify-UltraThin (<0.002)"),
+        ("falsify_sft", "Falsify-SFT (Imitation)"),
+        ("spurious_reward", "Spurious-Reward (2506.10947)"),
+        ("pyrefute_forward", "PyRefute Forward-Only"),
+        ("pyrefute_dual", "PyRefute Popperian-Dual"),
+    ]
+    t2_rows = []
+    for akey, albl in arm_order:
+        a = q15.get(akey)
+        if not a:
+            t2_rows.append([albl, "0", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"])
+            continue
+        ref_n = f"{_fmt_pct_msd(a.get('z3_ref_narrow_pass1'))} / {_fmt_pct_msd(a.get('z3_ref_narrow_pass8'))}"
+        ref_c = (
+            f"{_fmt_pct_msd(a.get('z3_ref_coarse_pass1'))} / {_fmt_pct_msd(a.get('z3_ref_coarse_pass8'))}"
+            if "z3_ref_coarse_pass1" in a
+            else "—"
+        )
+        ref_u = (
+            f"{_fmt_pct_msd(a.get('z3_ref_ultrathin_pass1'))} / {_fmt_pct_msd(a.get('z3_ref_ultrathin_pass8'))}"
+            if "z3_ref_ultrathin_pass1" in a
+            else "—"
+        )
+        t2_rows.append(
+            [
+                albl,
+                str(a.get("n_seeds", 0)),
+                _fmt_pct_msd(a.get("z3_id_pass1")),
+                _fmt_pct_msd(a.get("z3_id_pass4")),
+                _fmt_pct_msd(a.get("z3_id_pass16")),
+                _fmt_pct_msd(a.get("z3_id_pass32")),
+                _fmt_pct_msd(a.get("z3_ood_pass1")),
+                _fmt_pct_msd(a.get("z3_ood_pass4")),
+                _fmt_pct_msd(a.get("z3_ood_pass16")),
+                _fmt_pct_msd(a.get("z3_ood_pass32")),
+                ref_n,
+                f"{ref_c}; {ref_u}" if (ref_c != "—" or ref_u != "—") else "—",
+                _fmt_pct_msd(a.get("joint_exec_acc")) if "joint_exec_acc" in a else "—",
+                f"{_fmt_num_msd(a.get('kl_final'), 4)} / {_fmt_pct_msd(a.get('z3_fallback_rate'))}%",
+            ]
+        )
+    sections.append("## Table 2: Primary Qwen2.5-Coder-1.5B-Instruct Full-FT Matrix (Z3Spec-1000, Mean ± SD %)\n")
+    sections.append(
+        _md_table(
+            [
+                "Arm",
+                "Seeds",
+                "ID p@1",
+                "ID p@4",
+                "ID p@16",
+                "ID p@32",
+                "OOD p@1",
+                "OOD p@4",
+                "OOD p@16",
+                "OOD p@32",
+                "Ref Narrow p@1/p@8",
+                "Ref Coarse; Ultra p@1/p@8",
+                "Joint T_exec",
+                "KL_final / Z3 FB",
+            ],
+            t2_rows,
+            ["left", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right", "right"],
+        )
+        + "\n"
+    )
+
+    # Table 3: Paired Stratified Bootstrap Contrasts (10,000 Resamples)
+    contrasts = agg.get("arm_contrasts_qwen15b", {})
+    contrast_spec = [
+        ("dual_vs_forward", "Popperian-Dual vs Forward-Only", ("z3_id_pass1", "z3_ood_pass1", "z3_ood_pass32")),
+        ("dual_vs_nopo", "Popperian-Dual vs NOPO", ("z3_id_pass1", "z3_ood_pass1", "z3_ood_pass32")),
+        ("dual_vs_syn_exec", "Popperian-Dual vs Syn+Exec", ("z3_id_pass1", "z3_ood_pass1", "z3_ood_pass32")),
+        ("falsify_vs_forward", "Falsify-Only vs Forward-Only", ("z3_id_pass1", "z3_ood_pass32", "z3_ref_narrow_pass1")),
+        ("falsify_vs_exec", "Falsify-Only vs Exec-Only", ("z3_id_pass1", "z3_ood_pass1", "z3_ood_pass32")),
+        ("falsify_vs_sft", "Falsify-Only vs Falsify-SFT", ("z3_id_pass1", "z3_id_pass32", "z3_ood_pass32")),
+        ("falsify_narrow_vs_coarse", "Falsify-Narrow vs Coarse", ("z3_id_pass1", "z3_ood_pass32")),
+        ("falsify_narrow_vs_ultrathin", "Falsify-Narrow vs Ultra-Thin", ("z3_id_pass1", "z3_ood_pass32")),
+        ("pyrefute_dual_vs_forward", "PyRefute Dual vs Forward", ("pyrefute_p1", "pyrefute_p4", "z3_ood_pass32")),
+    ]
+    t3_rows = []
+    for ckey, clbl, metrics_list in contrast_spec:
+        cdict = contrasts.get(ckey)
+        if not cdict:
+            t3_rows.append([clbl, "—", "PENDING", "PENDING", "PENDING", "PENDING", "0"])
+            continue
+        added = False
+        for mname in metrics_list:
+            entry = cdict.get(mname)
+            if not entry:
+                continue
+            added = True
+            ci_str = f"[{entry['ci_low'] * 100:+.2f}, {entry['ci_high'] * 100:+.2f}]"
+            t3_rows.append(
+                [
+                    clbl,
+                    mname,
+                    f"{entry['diff'] * 100:+.2f}",
+                    ci_str,
+                    _fmt_pval(entry.get("p_value_one_sided_gt")),
+                    _fmt_pval(entry.get("p_value_two_sided", entry.get("p_value_perm"))),
+                    str(entry.get("n_items", 0)),
+                ]
+            )
+        if not added:
+            t3_rows.append([clbl, "—", "PENDING", "PENDING", "PENDING", "PENDING", "0"])
+    sections.append("## Table 3: Paired Stratified Bootstrap Arm Contrasts (10,000 Resamples, Qwen2.5-Coder-1.5B)\n")
+    sections.append(
+        _md_table(
+            ["Contrast (A - B)", "Metric", "Delta (pp)", "95% CI (pp)", "p (1-sided A>B)", "p (2-sided)", "N items"],
+            t3_rows,
+            ["left", "left", "right", "right", "right", "right", "right"],
+        )
+        + "\n"
+    )
+
+    # Table 4: arXiv:2610.39295 NFL Frontier Diagnostics
+    t4_rows = []
+    for split_lbl, diag_key in (("OOD", "nfl_diagnostic_ood"), ("ID", "nfl_diagnostic_id")):
+        for akey, albl in (
+            ("forward_only", "Forward-Only"),
+            ("falsify_only", "Falsify-Only"),
+            ("popperian_dual", "Popperian-Dual"),
+            ("nopo", "NOPO"),
+            ("syn_exec", "Syn+Exec"),
+            ("exec_only", "Exec-Only"),
+            ("falsify_sft", "Falsify-SFT"),
+        ):
+            diag = (q15.get(akey) or {}).get(diag_key)
+            if not diag:
+                continue
+            r_nfl = diag.get("R_NFL", diag.get("pass32_price_per_pass1"))
+            t4_rows.append(
+                [
+                    split_lbl,
+                    albl,
+                    _fmt_pp(diag.get("Delta_p1")),
+                    _fmt_pp(diag.get("Delta_p32")),
+                    f"{float(diag.get('NGR', 0.0)):+.3f}",
+                    f"{float(r_nfl):+.3f}" if r_nfl is not None else "—",
+                    f"{float(diag.get('rho_0', diag.get('order_preserving_spearman_r', 0.0))):+.3f}",
+                    str(diag.get("sign_variation_bound", "—")),
+                    str(diag.get("first_crossover_k")) if diag.get("first_crossover_k") is not None else "None",
+                    "YES" if diag.get("breaks_nfl_frontier") else "NO",
+                ]
+            )
+    if not t4_rows:
+        t4_rows.append(["OOD", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "—", "—", "PENDING"])
+    sections.append("## Table 4: arXiv:2610.39295 NFL Frontier Diagnostics (Qwen2.5-Coder-1.5B)\n")
+    sections.append(
+        _md_table(
+            ["Split", "Arm", "Delta_p1 (pp)", "Delta_p32 (pp)", "NGR", "R_NFL", "rho_0", "V(Delta p)", "k*", "Breaks NFL"],
+            t4_rows,
+            ["center", "left", "right", "right", "right", "right", "right", "right", "right", "center"],
+        )
+        + "\n"
+    )
+
+    # Table 5: P0-G5 3-Baseline Trajectory Envelope Pareto Checks
+    hc = agg.get("hypothesis_checks", {})
+    t5_rows = []
+    for cand_lbl, env_key in (
+        ("Popperian-Dual", "p0_g5_envelopes"),
+        ("Falsify-Only", "p0_g5_envelopes_falsify_only"),
+    ):
+        env_map = hc.get(env_key, {})
+        for bkey in ("forward_only", "nopo", "syn_exec"):
+            if bkey not in env_map:
+                if cand_lbl == "Popperian-Dual":
+                    t5_rows.append([cand_lbl, bkey, "OOD", "PENDING", "PENDING", "PENDING", "PENDING"])
+                continue
+            for spl_lbl, spl_k in (("OOD", "ood"), ("ID", "id")):
+                e = env_map[bkey][spl_k]
+                t5_rows.append(
+                    [
+                        cand_lbl,
+                        bkey,
+                        spl_lbl,
+                        _fmt_pp(e.get("margin_over_envelope_pass32")),
+                        _fmt_pp(e.get("step50_margin_pass32")),
+                        _fmt_pp(e.get("kl_matched_margin_pass32")),
+                        "PASS" if e.get("passes_h2_envelope_gate") else ("PARETO" if e.get("strict_envelope_pareto_dominates") else "FAIL"),
+                    ]
+                )
+    sections.append("## Table 5: P0-G5 3-Baseline KL-vs-pass@k Trajectory Envelope Checks\n")
+    sections.append(
+        _md_table(
+            ["Candidate", "Baseline", "Split", "Env Margin p@32 (pp)", "Step-50 Margin (pp)", "KL-Matched Margin (pp)", "Gate"],
+            t5_rows,
+            ["left", "left", "center", "right", "right", "right", "center"],
+        )
+        + "\n"
+    )
+
+    # Table 6: Cross-Family & Public OOD Transfer
+    t6_rows = []
+    for fam_key, fam_lbl, fam_arms in (
+        ("qwen15b", "Qwen2.5-Coder-1.5B", ("base", "forward_only", "falsify_only", "popperian_dual", "syn_exec", "pyrefute_forward", "pyrefute_dual")),
+        ("smollm3_3b", "SmolLM3-3B (/no_think)", ("base", "forward_only", "falsify_only", "popperian_dual", "nopo", "syn_exec", "falsify_sft")),
+        ("qwen3_4b", "Qwen3-4B (/no_think)", ("base", "forward_only", "popperian_dual")),
+    ):
+        fdict = agg.get(fam_key, {})
+        for akey in fam_arms:
+            a = fdict.get(akey)
+            if not a:
+                continue
+            po = a.get("public_ood", {})
+            he_str = (
+                f"{_fmt_pct_msd(po.get('humaneval_plus_p1'))} / {_fmt_pct_msd(po.get('humaneval_plus_p8'))}"
+                if "humaneval_plus_p1" in po
+                else "—"
+            )
+            mb_str = (
+                f"{_fmt_pct_msd(po.get('mbpp_plus_p1'))} / {_fmt_pct_msd(po.get('mbpp_plus_p8'))}"
+                if "mbpp_plus_p1" in po
+                else "—"
+            )
+            pr_str = _fmt_pct_msd(po.get("pyrefute_p1")) if "pyrefute_p1" in po else "—"
+            ci_str = _fmt_pct_msd(po.get("cruxeval_i")) if "cruxeval_i" in po else "—"
+            co_str = _fmt_pct_msd(po.get("cruxeval_o")) if "cruxeval_o" in po else "—"
+            t6_rows.append(
+                [
+                    fam_lbl,
+                    akey,
+                    _fmt_pct_msd(a.get("z3_id_pass1")),
+                    _fmt_pct_msd(a.get("z3_ood_pass32")),
+                    pr_str,
+                    he_str,
+                    mb_str,
+                    ci_str,
+                    co_str,
+                ]
+            )
+    if not t6_rows:
+        t6_rows.append(["PENDING", "—", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"])
+    sections.append("## Table 6: Cross-Family Replication & Real-Python Public OOD Transfer (%)\n")
+    sections.append(
+        _md_table(
+            ["Model Family", "Arm", "Z3 ID p@1", "Z3 OOD p@32", "PyRefute p@1", "HE+ p@1/p@8", "MBPP+ p@1/p@8", "CRUX-I", "CRUX-O"],
+            t6_rows,
+            ["left", "left", "right", "right", "right", "right", "right", "right", "right"],
+        )
+        + "\n"
+    )
+
+    # Table 7: Pre-Registered Verdict Ledger (H1-H4, KC1-KC6)
+    verdicts = agg.get("verdicts", {})
+    t7_rows = []
+    for vid in ("H1", "H2", "H3", "H4", "KC1", "KC2", "KC3", "KC4", "KC5", "KC6"):
+        v = verdicts.get(vid, {})
+        t7_rows.append(
+            [
+                vid,
+                v.get("status", "PENDING_MANIFEST"),
+                v.get("criteria", "—"),
+                v.get("summary", "—"),
+            ]
+        )
+    sections.append("## Table 7: Pre-Registered Hypothesis (H1–H4) & Kill-Criterion (KC1–KC6) Verdict Ledger\n")
+    sections.append(
+        _md_table(["ID", "Verdict", "Pre-Registered Criterion", "Observed Evidence"], t7_rows, ["center", "center", "left", "left"])
+        + "\n"
+    )
+
+    return "\n".join(sections)
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Aggregate SHA-256 verified POPPER manifests into JSON statistics and GFM Markdown tables."
+    )
+    parser.add_argument(
+        "--manifests-dir",
+        type=Path,
+        default=MANIFEST_DIR,
+        help=f"Directory containing committed *.json run manifests (default: {MANIFEST_DIR})",
+    )
+    parser.add_argument(
+        "--out-json",
+        type=Path,
+        default=DEFAULT_OUT_JSON,
+        help=f"Output path for aggregated JSON summary (default: {DEFAULT_OUT_JSON})",
+    )
+    parser.add_argument(
+        "--out-tables",
+        type=Path,
+        default=DEFAULT_OUT_TABLES,
+        help=f"Output path for GFM-valid Markdown summary tables (default: {DEFAULT_OUT_TABLES})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    manifests_dir = args.manifests_dir.resolve()
+    out_json = args.out_json.resolve()
+    out_tables = args.out_tables.resolve()
+
+    skip_names = {out_json.name} if out_json.parent == manifests_dir else set()
+    manifests, verified_count, sha_failures = _load_manifests_with_audit(
+        manifests_dir, skip_filenames=skip_names
+    )
+    agg = analyze_manifests(
+        manifests,
+        verified_manifests_count=verified_count,
+        sha256_failures=sha_failures,
+    )
+
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(agg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    md_text = render_summary_tables_md(agg)
+    out_tables.parent.mkdir(parents=True, exist_ok=True)
+    out_tables.write_text(md_text, encoding="utf-8")
+
+    print(
+        f"[analyze] Wrote {out_json} and {out_tables} "
+        f"(verified={verified_count}, sha256_failures={len(sha_failures)})."
+    )
     for vid in ("H1", "H2", "H3", "H4", "KC1", "KC2", "KC3", "KC4", "KC5", "KC6"):
         v = agg["verdicts"].get(vid, {})
         print(f"  {vid}: {v.get('status', 'UNKNOWN')} — {v.get('summary', '')}")

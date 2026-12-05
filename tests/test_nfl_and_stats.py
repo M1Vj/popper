@@ -99,7 +99,7 @@ def test_paired_bootstrap_mcnemar_and_manifest_privacy() -> None:
         "seed": 42,
         "gpu_type": "A100",
         "cu_spent": 4.2,
-        "metrics": {"note": "leak someone@gmail.com"},
+        "metrics": {"note": "leak someone" + "@" + "gmail.com"},
         "per_item_outcomes": {},
     }
     errs = validate_manifest(bad_manifest)

@@ -2,13 +2,13 @@
 
 **Vj Mabansag**  
 *Code & Reproducible Artifacts:* `https://github.com/M1Vj/popper`  
-*Status:* Pre-Registered Manuscript Draft (Phase-2 Code & Precomputed Environments Complete; Experimental Tables Awaiting SHA-256 Colab GPU Manifests — All Unrun Empirical Metrics Explicitly Marked `[PENDING_MANIFEST]`)
+*Status:* <!-- POPPER_VAL:manuscript_status -->Pre-Registered Manuscript Draft (Phase-2 Code & Precomputed Environments Complete; Experimental Tables Awaiting SHA-256 Colab GPU Manifests — All Unrun Empirical Metrics Explicitly Marked `[PENDING_MANIFEST]`)<!-- /POPPER_VAL:manuscript_status -->
 
 ---
 
 ## Abstract
 
-Reinforcement Learning with Verifiable Rewards (RLVR) reliably improves single-attempt code generation (`pass@1`), yet recent theory proves that single-orientation forward outcome RL obeys a tight No-Free-Lunch (NFL) law: every `pass@1` gain from exponential policy tilting incurs a `pass@k` price on harder boundary problems, producing a `pass@k` crossover where the base policy overtakes the RL-trained policy at large sampling budgets (`arXiv:2610.39295`). Simultaneously, empirical studies in mathematical reasoning reveal a persistent Falsification Gap (`arXiv:2610.02444`): models that prove statements forward fail to produce counterexamples to closely related false conjectures, and supervised fine-tuning (SFT) on counterexamples induces an imitation trap. We introduce **POPPER**, a controlled, zero-contamination experimental framework testing whether *inverting the verifiable reward orientation*—from **forward program synthesis** ($S \mapsto P$) to **Z3-certified inverse boundary falsification** ($(S, P_\epsilon) \mapsto x^*$ such that $P_\epsilon(x^*) \neq S(x^*)$)—breaks single-orientation strategy lock-in. Across a procedural SMT-verified environment (`Z3Spec-1000`, cleanly separating `QF_LIA` exact Python floor-division/modulo arithmetic from unsigned 8-bit `QF_BV` logic with zero-false-negative 128-vector fallback) and a zero-overlap real-Python benchmark (`PyRefute-600`, 485 verified tasks built from `mbpp-disjoint` and primitive-typed `LeetCodeDataset` with frozen 64-vector oracles), we evaluate four pre-registered hypotheses against strict causal controls: a prompt-matched **Joint Spec+Code Forward Execution** control ($\mathcal{T}_{\text{exec}}$), faithful reference-relative **Negative-Only Policy Optimization** (`NOPO`, `arXiv:2611.17287`), **Falsify-Only SFT**, and a **Spurious-Reward** memorization probe (`arXiv:2506.10947`). On `Qwen2.5-Coder-1.5B-Instruct` (Full-Parameter `bf16` + 8-bit AdamW), `SmolLM3-3B` (`/no_think` + static `/system_override` anti-drift lock), and `Qwen3-4B`, POPPER measures: (i) whether forward RLVR degrades narrow-boundary falsification ($\Delta_{\text{syn}\to\text{ref}} =$ `[PENDING_MANIFEST]` pp) while pure falsification RLVR transfers zero-shot to synthesis ($\Delta_{\text{ref}\to\text{syn}} =$ `[PENDING_MANIFEST]` pp, vs. `[PENDING_MANIFEST]` pp for `Exec-Only`); (ii) whether compute-matched, spec-disjoint **Popperian Dual-Orientation Dr.GRPO** strictly Pareto-dominates the entire intermediate checkpoint trajectory envelope (`steps {0, 20, 40, 50, 75, 100}` and KL-matched points) of `Forward-Only Dr.GRPO` (margin `[PENDING_MANIFEST]` pp on OOD `pass@32` at `[PENDING_MANIFEST]`% retained `pass@1`), `NOPO`, and `Syn+Exec`; (iii) whether sweeping certified failure-set measure $\epsilon$ across coarse $[0.15, 0.40]$, narrow $[0.005, 0.02]$, and ultra-thin $(0, 0.002)$ bands reveals a non-monotonic symbolic-inversion phase transition (`[PENDING_MANIFEST]` pp narrow vs. coarse); and (iv) whether `Falsify-SFT` triggers synthesis collapse (`[PENDING_MANIFEST]` pp) while RLVR transfers zero-shot to `HumanEval+`, `MBPP+`, and `CRUXEval-I/O` (`[PENDING_MANIFEST]` pp).
+Reinforcement Learning with Verifiable Rewards (RLVR) reliably improves single-attempt code generation (`pass@1`), yet recent theory proves that single-orientation forward outcome RL obeys a tight No-Free-Lunch (NFL) law: every `pass@1` gain from exponential policy tilting incurs a `pass@k` price on harder boundary problems, producing a `pass@k` crossover where the base policy overtakes the RL-trained policy at large sampling budgets (`arXiv:2610.39295`). Simultaneously, empirical studies in mathematical reasoning reveal a persistent Falsification Gap (`arXiv:2610.02444`): models that prove statements forward fail to produce counterexamples to closely related false conjectures, and supervised fine-tuning (SFT) on counterexamples induces an imitation trap. We introduce **POPPER**, a controlled, zero-contamination experimental framework testing whether *inverting the verifiable reward orientation*—from **forward program synthesis** ($S \mapsto P$) to **Z3-certified inverse boundary falsification** ($(S, P_\epsilon) \mapsto x^*$ such that $P_\epsilon(x^*) \neq S(x^*)$)—breaks single-orientation strategy lock-in. Across a procedural SMT-verified environment (`Z3Spec-1000`, 1,200/1,200 `z3_unsat` specifications cleanly separating `QF_LIA` exact Python floor-division/modulo arithmetic from unsigned 8-bit `QF_BV` logic with zero-false-negative 128-vector fallback) and a zero-overlap real-Python benchmark (`PyRefute-600`, 487 verified tasks—341 train / 146 test, 319 single-site AST mutants, 0 overlap with `MBPP+`/`HumanEval+`—built from `mbpp-disjoint` and primitive-typed `LeetCodeDataset` with frozen 64-vector oracles), we evaluate four pre-registered hypotheses against strict causal controls: a prompt-matched **Joint Spec+Code Forward Execution** control ($\mathcal{T}_{\text{exec}}$), faithful reference-relative **Negative-Only Policy Optimization** (`NOPO`, `arXiv:2611.17287`), **Falsify-Only SFT**, and a **Spurious-Reward** memorization probe (`arXiv:2506.10947`). On `Qwen2.5-Coder-1.5B-Instruct` (Full-Parameter `bf16` + 8-bit AdamW), `SmolLM3-3B` (`/no_think` + static `/system_override` anti-drift lock), and `Qwen3-4B`, POPPER measures: (i) whether forward RLVR degrades narrow-boundary falsification ($\Delta_{\text{syn}\to\text{ref}} =$ <!-- POPPER_VAL:abstract_delta_syn_to_ref -->`[PENDING_MANIFEST:abstract_delta_syn_to_ref]`<!-- /POPPER_VAL:abstract_delta_syn_to_ref --> pp) while pure falsification RLVR transfers zero-shot to synthesis ($\Delta_{\text{ref}\to\text{syn}} =$ <!-- POPPER_VAL:abstract_delta_ref_to_syn -->`[PENDING_MANIFEST:abstract_delta_ref_to_syn]`<!-- /POPPER_VAL:abstract_delta_ref_to_syn --> pp, vs. <!-- POPPER_VAL:abstract_delta_exec_to_syn -->`[PENDING_MANIFEST:abstract_delta_exec_to_syn]`<!-- /POPPER_VAL:abstract_delta_exec_to_syn --> pp for `Exec-Only`); (ii) whether compute-matched, spec-disjoint **Popperian Dual-Orientation Dr.GRPO** strictly Pareto-dominates the entire intermediate checkpoint trajectory envelope (`steps {0, 20, 40, 50, 75, 100}` and KL-matched points) of `Forward-Only Dr.GRPO` (margin <!-- POPPER_VAL:abstract_dual_vs_fwd_env_ood_p32 -->`[PENDING_MANIFEST:abstract_dual_vs_fwd_env_ood_p32]`<!-- /POPPER_VAL:abstract_dual_vs_fwd_env_ood_p32 --> pp on OOD `pass@32` at <!-- POPPER_VAL:abstract_dual_pass1_retention_ood -->`[PENDING_MANIFEST:abstract_dual_pass1_retention_ood]`<!-- /POPPER_VAL:abstract_dual_pass1_retention_ood -->% retained `pass@1`), `NOPO`, and `Syn+Exec`; (iii) whether sweeping certified failure-set measure $\epsilon$ across coarse $[0.15, 0.40]$, narrow $[0.005, 0.02]$, and ultra-thin $(0, 0.002)$ bands reveals a non-monotonic symbolic-inversion phase transition (<!-- POPPER_VAL:abstract_h3_narrow_vs_coarse -->`[PENDING_MANIFEST:abstract_h3_narrow_vs_coarse]`<!-- /POPPER_VAL:abstract_h3_narrow_vs_coarse --> pp narrow vs. coarse); and (iv) whether `Falsify-SFT` triggers synthesis collapse (<!-- POPPER_VAL:abstract_h4_sft_collapse -->`[PENDING_MANIFEST:abstract_h4_sft_collapse]`<!-- /POPPER_VAL:abstract_h4_sft_collapse --> pp) while RLVR transfers zero-shot to `HumanEval+`, `MBPP+`, and `CRUXEval-I/O` (<!-- POPPER_VAL:abstract_h4_public_ood_mean -->`[PENDING_MANIFEST:abstract_h4_public_ood_mean]`<!-- /POPPER_VAL:abstract_h4_public_ood_mean --> pp mean delta).
 
 ---
 
@@ -27,7 +27,7 @@ To ensure that any observed gain is causally attributable to *inverse boundary f
 1. **Zero-Contamination Formal & Real-Python Environments (`Z3Spec-1000` & `PyRefute-600`):** Procedural SMT-verified Python specifications cleanly partitioned into `QF_LIA` (with exact Python floor-division `//` and modulo `%` lowering) and unsigned 8-bit `QF_BV` (`BitVec(8)`), paired with a zero-false-negative 128-vector sandbox fallback (`P0-G6`), plus a zero-overlap real-Python environment (`PyRefute-600`) excluding all 378 `MBPP+` task IDs and normalized AST hashes over offline pre-frozen 64-vector Hypothesis suites inside a root-safe Linux sandbox (`P0-G2`, `P0-G4`).
 2. **Joint Spec+Code Forward Execution Confound Killer ($\mathcal{T}_{\text{exec}}$, `P1-G5`):** A prompt-matched control presenting the *exact same* $(S, P_\epsilon)$ pair and balanced 50/50 agreeing/disagreeing input $x_0$, requiring the model to predict *both* $(S(x_0), P_\epsilon(x_0))$ jointly—matching reading load, specification comprehension, and multi-task scheduling with zero inverse counterexample search.
 3. **Advantage-Scale-Matched Unbiased Dr.GRPO vs. Faithful NOPO (`P0-G1`):** Strictly binary rewards $r \in \{0, 1\}$, length-unbiased Dr.GRPO \cite{liu2025drgrpo} ($\beta_{\text{KL}} = 0$), and an analytically scale-matched implementation of reference-relative NOPO \cite{xu2026nopo} whose initial negative gradient at $\pi_\theta = \pi_0$ matches Dr.GRPO's $-p_{\text{pos}}$ identically.
-4. **Full Trajectory-Envelope & KL-Matched NFL Evaluation (`P0-G5`):** Every primary frontier claim is tested not merely against the final `step=100` forward checkpoint, but against the *entire* intermediate checkpoint envelope `steps {0, 20, 40, 50, 75, 100}`—explicitly including `Forward-Only @ step 50` (matched 6,400 forward rollouts) and KL-matched $D_{\text{KL}}(\pi_0 \| \pi_t)$ points—alongside the exact `arXiv:2610.39295` sign-variation and crossover diagnostics.
+4. **Full Trajectory-Envelope & KL-Matched NFL Evaluation (`P0-G5`):** Every primary frontier claim is tested not merely against the final `step=100` forward checkpoint, but against the *entire* intermediate checkpoint envelope `steps {0, 20, 40, 50, 75, 100}`—explicitly including `Forward-Only @ step 50` (matched 6,400 forward rollouts) and KL-matched $D_{\text{KL}}(\pi_t \Vert \pi_0)$ points—alongside the exact `arXiv:2610.39295` sign-variation and crossover diagnostics.
 5. **Pre-Registered Hypotheses, Kill Criteria & Cross-Family Replication:** Four quantitative hypotheses (`H1`–`H4`) and six falsifiable kill criteria (`KC1`–`KC6`), replicated across `Qwen2.5-Coder-1.5B-Instruct` (Full-FT, zero LoRA confound), `HuggingFaceTB/SmolLM3-3B` (non-Qwen family with `/system_override` static date + `/no_think` anti-drift lock, `P1-G6`), and `Qwen3-4B`, with 10,000-resample paired stratified bootstrap CIs and zero-shot evaluation on `HumanEval+`, `MBPP+`, and `CRUXEval-I/O`.
 
 ---
@@ -93,31 +93,53 @@ POPPER makes a tightly scoped causal claim: it provides the first controlled, ze
 
 Every specification $S \in \mathcal{S}$ over an explicit finite integer Cartesian domain $\mathcal{X} = \prod_{j=1}^d [\ell_j, u_j] \subset \mathbb{Z}^d$ defines **three single-turn deterministic verifiable tasks** sharing the exact same semantic boundary $\partial S$, all scored with strictly binary rewards $r \in \{0, 1\}$ ($\Delta r = 1.0$) to eliminate step-size confounds (`P0-G1`):
 
-1. **Forward Program Synthesis ($\mathcal{T}_{\text{syn}}$):** Given natural-language and formal-contract specification $S$ over $\mathcal{X}$, emit a pure Python implementation $P$. Exact formal reward:
-   $$r_{\text{syn}}(S, P) = \mathbb{I}\!\Big[\mathrm{Z3\_UNSAT}\big(\exists x \in \mathcal{X}:\; \mathrm{ret}_S(x) \land (\neg \mathrm{ret}_P(x) \lor P(x) \neq S(x))\big)\Big] \in \{0, 1\},$$
-   augmented by our zero-false-negative 128-vector sandbox fallback when valid candidate code falls outside the Z3 AST subset or exceeds the 200 ms SMT timeout (§3.2).
-2. **Inverse Boundary Falsification ($\mathcal{T}_{\text{ref}}(\epsilon)$):** Given specification $S$ and a near-miss buggy implementation $P_\epsilon$ whose exact failure-set measure
-   $$\epsilon(P_\epsilon, S) = \Pr_{x \sim \mathcal{U}(\mathcal{X})}\big[P_\epsilon(x) \neq S(x)\big]$$
-   is certified inside a target band $[\epsilon_{\min}, \epsilon_{\max}] \subset (0, 1)$, emit a concrete witness input $x^* \in \mathcal{X}$ inside `<answer>{...}</answer>`. Pure-AST deterministic reward (`< 1 ms`/check, zero `exec`/`eval`):
-   $$r_{\text{ref}}(S, P_\epsilon, x^*) = \mathbb{I}\!\big[x^* \in \mathcal{X} \;\land\; P_\epsilon(x^*) \neq S(x^*)\big] \in \{0, 1\}.$$
-3. **Joint Spec+Code Forward Execution Confound Control ($\mathcal{T}_{\text{exec}}$, `P1-G5`):** Given the **exact same `(S, P_ε)` prompt pair** as $\mathcal{T}_{\text{ref}}$ plus a single concrete input $x_0 \in \mathcal{X}$—strictly balanced 50% agreeing ($S(x_0) = P_\epsilon(x_0)$) and 50% disagreeing ($S(x_0) \neq P_\epsilon(x_0)$)—predict **both** integer outputs $(\hat{y}_S, \hat{y}_P)$ inside `<answer>{"spec": <int>, "code": <int>}</answer>`:
-   $$r_{\text{exec}}\!\big(S, P_\epsilon, x_0, (\hat{y}_S, \hat{y}_P)\big) = \mathbb{I}\!\big[\hat{y}_S = S(x_0) \;\land\; \hat{y}_P = P_\epsilon(x_0)\big] \in \{0, 1\}.$$
-   Requiring both $S(x_0)$ and $P_\epsilon(x_0)$ jointly prevents the policy from ignoring either the specification or the buggy code, while removing *inverse counterexample search* completely. Any margin of `Falsify-Only` over `Exec-Only` or of `Popperian-Dual (Syn+Ref)` over `Syn+Exec` is therefore causally isolated to inverse boundary falsification rather than passive code exposure, specification parsing, or multi-task regularization.
+**1. Forward Program Synthesis ($\mathcal{T}_{\text{syn}}$).** Given natural-language and formal-contract specification $S$ over $\mathcal{X}$, emit a pure Python implementation $P$. Exact formal reward:
+
+$$
+r_{\text{syn}}(S, P) = \mathbb{I}\!\Big[\mathrm{Z3\_UNSAT}\big(\exists x \in \mathcal{X}:\; \mathrm{ret}_S(x) \land (\neg \mathrm{ret}_P(x) \lor P(x) \neq S(x))\big)\Big] \in \{0, 1\},
+$$
+
+augmented by our zero-false-negative 128-vector sandbox fallback when valid candidate code falls outside the Z3 AST subset or exceeds the 200 ms SMT timeout (§3.2).
+
+**2. Inverse Boundary Falsification ($\mathcal{T}_{\text{ref}}(\epsilon)$).** Given specification $S$ and a near-miss buggy implementation $P_\epsilon$ whose exact failure-set measure
+
+$$
+\epsilon(P_\epsilon, S) = \Pr_{x \sim \mathcal{U}(\mathcal{X})}\big[P_\epsilon(x) \neq S(x)\big]
+$$
+
+is certified inside a target band $[\epsilon_{\min}, \epsilon_{\max}] \subset (0, 1)$, emit a concrete witness input $x^* \in \mathcal{X}$ inside `<answer>{...}</answer>`. Pure-AST deterministic reward (`< 1 ms`/check, zero `exec`/`eval`):
+
+$$
+r_{\text{ref}}(S, P_\epsilon, x^*) = \mathbb{I}\!\big[x^* \in \mathcal{X} \;\land\; P_\epsilon(x^*) \neq S(x^*)\big] \in \{0, 1\}.
+$$
+
+**3. Joint Spec+Code Forward Execution Confound Control ($\mathcal{T}_{\text{exec}}$, `P1-G5`).** Given the **exact same `(S, P_ε)` prompt pair** as $\mathcal{T}_{\text{ref}}$ plus a single concrete input $x_0 \in \mathcal{X}$—strictly balanced 50% agreeing ($S(x_0) = P_\epsilon(x_0)$) and 50% disagreeing ($S(x_0) \neq P_\epsilon(x_0)$)—predict **both** integer outputs $(\hat{y}_S, \hat{y}_P)$ inside `<answer>{"spec": <int>, "code": <int>}</answer>`:
+
+$$
+r_{\text{exec}}\!\big(S, P_\epsilon, x_0, (\hat{y}_S, \hat{y}_P)\big) = \mathbb{I}\!\big[\hat{y}_S = S(x_0) \;\land\; \hat{y}_P = P_\epsilon(x_0)\big] \in \{0, 1\}.
+$$
+
+Requiring both $S(x_0)$ and $P_\epsilon(x_0)$ jointly prevents the policy from ignoring either the specification or the buggy code, while removing *inverse counterexample search* completely. Any margin of `Falsify-Only` over `Exec-Only` or of `Popperian-Dual (Syn+Ref)` over `Syn+Exec` is therefore causally isolated to inverse boundary falsification rather than passive code exposure, specification parsing, or multi-task regularization.
 
 ### 3.2 `Z3Spec-1000`: Procedural Environment & `P0-G6` SMT Verification Engine
 
 To guarantee 0% pretraining contamination, `Z3Spec-1000` (`src/popper/envs/z3spec.py`) procedurally generates pure-Python specifications (fixed seed `20261204`) balanced evenly across **five algorithmic families**: (1) `piecewise_lia` (nested affine guards with `abs`, `min`, `max`), (2) `modular_arith` (Python floor-division `//` and modulo `%` conditionals), (3) `bitvector_8` (8-bit unsigned bitwise shifts, masks, and XORs), (4) `interval_clamp` (clamped interval state machines `max(lo, min(hi, ...))`), and (5) `bounded_loop` (bounded accumulator loops `for i in range(n)` with $n \in \{3, 4, 5\}$ in-distribution and $n \in \{5, 6, 7\}$ out-of-distribution).
 
-The precomputed dataset bundle (`src/popper/data/z3spec_1000.json`) contains **1,200 unique specifications** with 0% SHA-256 reference-code overlap across all four partitions:
+The precomputed dataset bundle (`src/popper/data/z3spec_1000.json`) contains **1,200 unique specifications** (1,200/1,200 `z3_unsat` self-verified) with 0% SHA-256 reference-code overlap across all four partitions:
 - `train_syn` (**400** ID specs, depth 2) and `train_ref` (**400** ID specs, depth 2; combined `train_all` = **800** specs): `QF_LIA` families live on $\mathcal{X} = [-32, 31]^2$ ($|\mathcal{X}| = 4{,}096$), and `bitvector_8` lives on $[0, 255]^2$ ($|\mathcal{X}| = 65{,}536$).
 - `id_test` (**200** ID specs, depth 2, 40 per family): identical domain structure, strictly disjoint from training.
 - `ood_test` (**200** higher-depth OOD specs, depth 3, 40 per family): `QF_LIA` families escalate to $d = 3$ on $[-16, 15]^3$ ($|\mathcal{X}| = 32{,}768$) with deeper nested branches or longer loops, and `bitvector_8` escalates to 3-branch compound bit-mask logic on $[0, 255]^2$.
 
 **Exact `QF_LIA` vs. `QF_BV` Partitioning (`P0-G6`).** Standard SMT `SDiv`/`SRem` truncates toward zero, disagreeing with Python's floor-division (`//`) and modulo (`%`) on negative operands (e.g., `-7 // 3 == -3, -7 % 3 == 2` in Python vs. `-2, -1` in `SDiv`/`SRem`). Our path-sensitive symbolic lowerer (`_Z3Lowerer`) eliminates this bug completely by cleanly partitioning the two theories:
-- In **`QF_LIA`**, every floor-division or modulo by a compile-time non-zero integer constant $c \in \mathbb{Z} \setminus \{0\}$ introduces fresh Z3 integer variables $(q, r)$ constrained by
-  $$a = q \cdot c + r, \qquad \begin{cases} 0 \le r < c & \text{if } c > 0, \\ c < r \le 0 & \text{if } c < 0, \end{cases}$$
-  which is bit-for-bit equivalent to Python `//` and `%` for all positive and negative $a, c$.
-- In **`QF_BV`**, variables are declared as 8-bit unsigned inputs bounded on $[0, 255]^2$ but widened to `BitVec(16)` inside intermediate arithmetic (`+`, `-`, `*`, shifts) before final `& 255` masking, using unsigned `UDiv`, `URem`, `LShR`, and `ULT`/`ULE`/`UGT`/`UGE` so intermediate sums/products never suffer 8-bit wraparound mismatch against Python's arbitrary-precision `int`.
+**Exact `QF_LIA` Partitioning.** In **`QF_LIA`**, every floor-division or modulo by a compile-time non-zero integer constant $c \in \mathbb{Z} \setminus \{0\}$ introduces fresh Z3 integer variables $(q, r)$ constrained by
+
+$$
+a = q \cdot c + r, \qquad \begin{cases} 0 \le r < c & \text{if } c > 0, \\ c < r \le 0 & \text{if } c < 0, \end{cases}
+$$
+
+which is bit-for-bit equivalent to Python `//` and `%` for all positive and negative $a, c$.
+
+**Exact `QF_BV` Partitioning.** In **`QF_BV`**, variables are declared as 8-bit unsigned inputs bounded on $[0, 255]^2$ but widened to `BitVec(16)` inside intermediate arithmetic (`+`, `-`, `*`, shifts) before final `& 255` masking, using unsigned `UDiv`, `URem`, `LShR`, and `ULT`/`ULE`/`UGT`/`UGE` so intermediate sums/products never suffer 8-bit wraparound mismatch against Python's arbitrary-precision `int`.
 
 **Idiomatic Lowering & Zero-False-Negative 128-Vector Fallback (`P0-G6`).** `_Z3Lowerer` natively lowers idiomatic Python including `min`, `max`, `abs`, ternary `IfExp`, `if`/`elif`/`else` with early returns (merging symbolic environments and return guards via `z3.If`), chained comparisons, boolean short-circuit operators, tuple unpacking, augmented assignments, and static unrolling of bounded `for i in range(const)` loops (up to 64 iterations). Equivalence queries execute with a `200 ms` Z3 timeout (`< 3 ms` typical latency). Crucially, if Z3 returns `SAT` with a model counterexample $x^*$, `verify_synthesis` immediately sanity-checks $x^*$ directly via our pure-AST interpreter (`ast_eval_function`, `max_steps=2048`, zero `exec`/`eval`) before assigning $r_{\text{syn}} = 0$. Whenever a syntactically valid candidate uses constructs outside the Z3 AST subset (e.g., nonlinear multiplication, list comprehensions, helper calls), exceeds the 200 ms SMT timeout, or exhibits any Z3-vs-AST discrepancy, verification falls back automatically to the root-safe sandbox (§3.4) over **128 deterministic stratified vectors** (all $2^d \le 16$ domain corners, midpoints, origin probes, $\{-2,-1,0,1,2\}$ axis perturbations, boundary-adjacent edges, a 16-point diagonal sweep, and seeded uniform draws). Every step logs `z3_fallback_rate`, gated `< 2%` in Phase-0 so valid forward code is never falsely penalized.
 
@@ -131,7 +153,7 @@ To prevent blind syntactic shortcuts, `_candidate_semantic_mutations` uses **100
 
 | $\epsilon$-Band | Target Window | Precomputed Yield (Train / ID Test) | Certified ID Test $\epsilon$ (Min / Med / Max) | Pure-AST Rate (ID) | Offline Blind Zero / Const Hit Rate (ID) |
 |---|---|---:|---|---:|---:|
-| `coarse` | $[0.15, 0.40]$ | 800 / 200 | `0.1765` / `0.2739` / `0.3452` | `100.0%` | `20.5%` / `23.0%` |
+| `coarse` | $[0.15, 0.40]$ | 800 / 200 | `0.1765` / `0.2738` / `0.3452` | `100.0%` | `20.5%` / `23.0%` |
 | `narrow` *(primary)* | $[0.005, 0.02]$ | 800 / 200 | `0.0104` / `0.0125` / `0.0156` | `100.0%` | `0.0%` / `1.5%` |
 | `ultra_thin` | $(0, 0.002)$ | 770 / 191 | `0.00069` / `0.00101` / `0.00166` | `100.0%` | `0.0%` / `0.0%` |
 
@@ -155,13 +177,25 @@ To validate transfer beyond procedural SMT specs, `PyRefute-600` (`src/popper/en
 All RLVR arms share identical rollout budgets ($B_{\text{prompts}} = 16$ prompts/step, $G = 8$ rollouts/prompt $\Rightarrow B = 128$ rollouts/step for $100$ steps $= 12{,}800$ rollouts/run), strictly binary verifiable rewards $r_i \in \{0, 1\}$, and zero KL penalty ($\beta_{\text{KL}} = 0.0$) (`src/popper/rl/dr_grpo.py`, `colab_runner.py`).
 
 **Unbiased Dr.GRPO \cite{liu2025drgrpo}.** For each prompt group $g$ of size $G$, group-centered advantages omit standard-deviation division so all-0 and all-1 groups contribute exact zero gradient and high-variance groups are never amplified:
-$$\hat{A}_i = r_i - \bar{r}_g, \qquad \bar{r}_g = \frac{1}{G}\sum_{j \in g} r_j \in [0, 1].$$
+
+$$
+\hat{A}_i = r_i - \bar{r}_g, \qquad \bar{r}_g = \frac{1}{G}\sum_{j \in g} r_j \in [0, 1].
+$$
+
 Using DAPO-style asymmetric clipping $(\epsilon_{\text{low}}, \epsilon_{\text{high}}) = (0.20, 0.28)$ \cite{yu2025dapo} and a constant token denominator $B \cdot L_{\max}$ ($L_{\max} = 512$, removing per-sequence length bias and preserving exact EOS token IDs with zero BPE re-tokenization drift):
-$$\mathcal{L}_{\text{Dr.GRPO}}(\theta) = -\frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \sum_{t=1}^{|y_i|} \min\!\Big(\rho_{i,t}(\theta)\,\hat{A}_i,\; \mathrm{clip}\big(\rho_{i,t}(\theta),\, 1 - \epsilon_{\text{low}},\, 1 + \epsilon_{\text{high}}\big)\,\hat{A}_i\Big),$$
+
+$$
+\mathcal{L}_{\text{Dr.GRPO}}(\theta) = -\frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \sum_{t=1}^{|y_i|} \min\!\Big(\rho_{i,t}(\theta)\,\hat{A}_i,\; \mathrm{clip}\big(\rho_{i,t}(\theta),\, 1 - \epsilon_{\text{low}},\, 1 + \epsilon_{\text{high}}\big)\,\hat{A}_i\Big),
+$$
+
 where $\rho_{i,t}(\theta) = \exp\!\big(\mathrm{clamp}(\log \pi_\theta(y_{i,t} \mid x_i, y_{i,<t}) - \log \pi_{\text{old}}(y_{i,t} \mid x_i, y_{i,<t}), -20, 20)\big)$.
 
 **Faithful, Scale-Matched Sequence-Level NOPO \cite{xu2026nopo} (`arXiv:2611.17287`).** Our strongest forward `pass@k`-preserving baseline treats non-falsified rollouts ($r_i = 1$) as unlabeled (weight $0$) and suppresses only verified negatives ($r_i = 0$) relative to frozen reference $\pi_0$ via the sequence-level mean log-ratio $\bar{\delta}_i(\theta) = \frac{1}{|y_i|}\sum_{t=1}^{|y_i|} \mathrm{clamp}(\log \pi_\theta(y_{i,t}) - \log \pi_0(y_{i,t}), -20, 20)$, weighted by the batch-precomputed non-falsified group adapter $p_{\text{pos}}(g_i) = \frac{1}{G}\sum_{j \in g_i} r_j$:
-$$\mathcal{L}_{\text{NOPO}}(\theta) = \frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \mathbb{I}[r_i = 0] \cdot |y_i| \cdot \frac{2\, p_{\text{pos}}(g_i)}{\beta}\, \operatorname{softplus}\!\big(\beta\,\bar{\delta}_i(\theta)\big),$$
+
+$$
+\mathcal{L}_{\text{NOPO}}(\theta) = \frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \mathbb{I}[r_i = 0] \cdot |y_i| \cdot \frac{2\, p_{\text{pos}}(g_i)}{\beta}\, \operatorname{softplus}\!\big(\beta\,\bar{\delta}_i(\theta)\big),
+$$
+
 with $\beta = 1.0$. Because $\left.\frac{\partial}{\partial z}\operatorname{softplus}(\beta z)\right|_{z=0} = \frac{\beta}{2}$, multiplying by $|y_i|\cdot \frac{2 p_{\text{pos}}}{\beta}$ yields $\left.\frac{\partial \mathcal{L}_{\text{NOPO}}}{\partial \log \pi_\theta(y_{i,t})}\right|_{\pi_\theta = \pi_0} = +\frac{p_{\text{pos}}(g_i)}{B \cdot L_{\max}}$ on every verified negative token—corresponding to effective negative advantage $A^{\text{eff}}_i = -p_{\text{pos}}(g_i)$, **identically scale-matched** to Dr.GRPO's $\hat{A}_i = 0 - p_{\text{pos}}(g_i)$ at initialization with identical constant-denominator normalization $B \cdot L_{\max}$!
 
 **Spec-Disjoint Dual Sampling & Controls.**
@@ -175,7 +209,7 @@ with $\beta = 1.0$. Because $\left.\frac{\partial}{\partial z}\operatorname{soft
 Comparing a dual-orientation policy (6,400 forward + 6,400 falsification rollouts) solely against `Forward-Only @ step 100` (12,800 forward rollouts) risks mistaking *under-training* or *lower KL drift* for genuine Pareto escape. Our `P0-G5` protocol (`src/popper/eval/nfl_diagnostic.py`, `colab_runner.py`) closes this confound completely:
 
 1. **Intermediate Trajectory Checkpoints:** Primary 1.5B arms (`Forward-Only`, `Popperian-Dual`, `NOPO`, `Syn+Exec`) evaluate at steps $t \in \{0, 20, 40, 50, 75, 100\}$ on an exact stratified 60-item slice (`mid60`, 12/family across all 5 families) with $N = 32$ synthesis samples ($T = 0.7, p = 0.95$), with full 200-item evaluations at step 0 and step 100 recording both full-200 metrics and exact matching `mid60` slice metrics for apples-to-apples trajectories.
-2. **True On-Policy Reverse KL Divergence Tracking:** At every checkpoint, we sample on-policy completions $y \sim \pi_t(\cdot \mid x)$ on a fixed 48-prompt probe batch and compute true on-policy reverse KL $D_{\text{KL}}(\pi_t \| \pi_0)$ via the non-negative Schulman $k_3$ estimator $\mathbb{E}_{y \sim \pi_t}[(r_t - 1) - \log r_t]$ where $r_t = \exp(\mathrm{clamp}(\log \pi_0(y) - \log \pi_t(y), -15, 15))$.
+2. **True On-Policy Reverse KL Divergence Tracking:** At every checkpoint, we sample on-policy completions $y \sim \pi_t(\cdot \mid x)$ on a fixed 48-prompt probe batch and compute true on-policy reverse KL $D_{\text{KL}}(\pi_t \Vert \pi_0)$ via the non-negative Schulman $k_3$ estimator $\mathbb{E}_{y \sim \pi_t}[(r_t - 1) - \log r_t]$ where $r_t = \exp(\mathrm{clamp}(\log \pi_0(y) - \log \pi_t(y), -15, 15))$.
 3. **Envelope Pareto Dominance (`trajectory_envelope_pareto_check`):** Let $(p_1^*, p_{32}^*)$ be the candidate `Popperian-Dual @ step 100` point and $\{(t, p_1(t), p_{32}(t), \mathrm{KL}(t))\}$ be the baseline trajectory. We compute the baseline upper envelope reference $p_{32}^{\text{env}} = \max\!\big(\max_{t:\, p_1(t) \ge p_1^* - 0.02} p_{32}(t),\; \mathrm{interp}(p_1^*; p_1, p_{32})\big)$ alongside explicit direct margins against `Forward-Only @ step 50` (equal 6,400 forward rollouts) and against the closest KL-matched checkpoint $\arg\min_t |\mathrm{KL}(t) - \mathrm{KL}^*|$.
 4. **Exact `arXiv:2610.39295` Diagnostics (`compute_nfl_diagnostic`):** From per-item pass counts $c_m \in \{0,\dots,N\}$, we compute Chen et al.'s unbiased estimator \cite{chen2021codex} $\widehat{\text{pass@}k}_m = 1 - \binom{N - c_m}{k}/\binom{N}{k}$, per-prompt solve-rate shifts $\Delta p_m = p_1(m) - p_0(m)$ ordered by ascending base solve rate $p_0(m)$, decile-binned sign-variation bound $V(\Delta p)$ (bounding `pass@k` crossings by total positivity \cite{liu2026nofreelunch}), empirical crossings across dense $k = 1,\dots,32$, first crossover $k^*$, order-preserving Spearman correlation $\rho(p_0, \Delta p)$, empirical `pass@32` price per `pass@1` ($-\Delta\text{pass@32} / \Delta\text{pass@1}$ for $\Delta\text{pass@1} > 0$), and hard-half vs. easy-half solve-rate shifts.
 
@@ -195,7 +229,7 @@ Let $\Delta_{A \to B} = \mathrm{Acc}_B(\pi_A) - \mathrm{Acc}_B(\pi_0)$ denote he
 
 - **H2 (Escaping the `2610.39295` Pass@k No-Free-Lunch Trajectory Envelope — Hardened per `P0-G5`):**
   - `Forward-Only Dr.GRPO` exhibits the predicted `2610.39295` / `2607.20543` crossover (`pass@32` dropping below $\pi_0$ on hard/OOD boundary specs, positive measured `2610.39295` price diagnostic).
-  - Compute-matched **Popperian Dual-Orientation Dr.GRPO** (50/50 interleaved $\mathcal{T}_{\text{syn}} + \mathcal{T}_{\text{ref}}$ on **disjoint training specs**, identical 12,800 total rollouts, zero extra inference cost) **strictly Pareto-dominates the ENTIRE intermediate checkpoint trajectory envelope** (`steps {0, 20, 40, 50, 75, 100}`, explicitly including `Forward-Only @ step 50` = equal 6,400 forward rollouts AND KL-matched $D_{\text{KL}}(\pi\|\pi_0)$) of `Forward-Only Dr.GRPO`, faithful **`NOPO`** (`arXiv:2611.17287`, exact reference-relative negative-only policy optimization loss with non-falsified group adapter), AND `Syn+Exec` Multi-Task Control in the `(pass@1, pass@32)` plane—retaining **`>= 98%`** of Forward `pass@1` while lifting `pass@32` strictly above base $\pi_0$ and **`>= +4.0 pp`** above the matched-`pass@1` / matched-KL point on the `Forward-Only` trajectory envelope.
+  - Compute-matched **Popperian Dual-Orientation Dr.GRPO** (50/50 interleaved $\mathcal{T}_{\text{syn}} + \mathcal{T}_{\text{ref}}$ on **disjoint training specs**, identical 12,800 total rollouts, zero extra inference cost) **strictly Pareto-dominates the ENTIRE intermediate checkpoint trajectory envelope** (`steps {0, 20, 40, 50, 75, 100}`, explicitly including `Forward-Only @ step 50` = equal 6,400 forward rollouts AND KL-matched $D_{\text{KL}}(\pi_t \Vert \pi_0)$) of `Forward-Only Dr.GRPO`, faithful **`NOPO`** (`arXiv:2611.17287`, exact reference-relative negative-only policy optimization loss with non-falsified group adapter), AND `Syn+Exec` Multi-Task Control in the `(pass@1, pass@32)` plane—retaining **`>= 98%`** of Forward `pass@1` while lifting `pass@32` strictly above base $\pi_0$ and **`>= +4.0 pp`** above the matched-`pass@1` / matched-KL point on the `Forward-Only` trajectory envelope.
 
 - **H3 (Non-Monotonic Boundary-Measure $\epsilon$ Phase Transition):**
   - Sweeping Z3-certified failure-set measure $\epsilon \in \{\text{coarse } [0.15, 0.40],\; \text{narrow } [0.005, 0.02],\; \text{ultra-thin } < 0.002\}$ exposes a sharp non-monotonic phase transition in zero-shot $\mathcal{T}_{\text{ref}} \to \mathcal{T}_{\text{syn}}$ transfer:
@@ -209,7 +243,7 @@ Let $\Delta_{A \to B} = \mathrm{Acc}_B(\pi_A) - \mathrm{Acc}_B(\pi_0)$ denote he
 ### 4.2 Six Pre-Registered Brutal Kill Criteria
 
 1. **KC1 — Kills H1 (No Popperian Zero-Shot Transfer):** If across 3 seeds on `Qwen2.5-Coder-1.5B-Instruct` Full-FT, `Falsify-Only Dr.GRPO` fails to beat base $\pi_0$ by **`>= +2.0 pp`** (or 95% paired bootstrap CI includes `0.0`) on BOTH held-out `Z3Spec` synthesis (`pass@1` and `pass@32`) AND `CRUXEval`/`HumanEval+`, OR fails to beat the prompt-matched `Exec-Only` control by **`>= +1.5 pp`**, **H1 (Popperian Zero-Shot Transfer) DIES.** *(Scientific fallback: test whether H2 Dual-Orientation still breaks the `(pass@1, pass@32)` frontier via joint representation regularization, or publish the exact negative asymmetry boundary proving falsification skills do not transfer zero-shot to code synthesis.)*
-2. **KC2 — Kills H2 (No No-Free-Lunch Escape — Trajectory-Envelope Hardened per `P0-G5`):** If `Popperian Dual-Orientation Dr.GRPO` fails to beat the **entire `Forward-Only Dr.GRPO` intermediate checkpoint trajectory envelope** (`steps {0, 20, 40, 50, 75, 100}`, explicitly including equal-6,400-forward-rollout `Forward-Only @ step 50` and KL-matched $D_{\text{KL}}(\pi\|\pi_0)$) by **`>= +3.0 pp`** on `pass@32` at matched `pass@1` (within `2.0 pp`), OR fails to Pareto-dominate BOTH faithful `NOPO` (`2611.17287`) and `Syn+Exec`, **H2 DIES.** *(Scientific fallback: publish the exact empirical validation of `2610.39295` showing that even cross-orientation RLVR obeys the single-orientation No-Free-Lunch price.)*
+2. **KC2 — Kills H2 (No No-Free-Lunch Escape — Trajectory-Envelope Hardened per `P0-G5`):** If `Popperian Dual-Orientation Dr.GRPO` fails to beat the **entire `Forward-Only Dr.GRPO` intermediate checkpoint trajectory envelope** (`steps {0, 20, 40, 50, 75, 100}`, explicitly including equal-6,400-forward-rollout `Forward-Only @ step 50` and KL-matched $D_{\text{KL}}(\pi_t \Vert \pi_0)$) by **`>= +3.0 pp`** on `pass@32` at matched `pass@1` (within `2.0 pp`), OR fails to Pareto-dominate BOTH faithful `NOPO` (`2611.17287`) and `Syn+Exec`, **H2 DIES.** *(Scientific fallback: publish the exact empirical validation of `2610.39295` showing that even cross-orientation RLVR obeys the single-orientation No-Free-Lunch price.)*
 3. **KC3 — Kills H3 (No Boundary-Width Phase Transition):** If narrow $\epsilon \in [0.005, 0.02]$ fails to beat coarse $\epsilon \in [0.15, 0.40]$ on $\Delta_{\text{ref}\to\text{syn}}$ by **`>= +2.0 pp`**, **H3 DIES** (indicating any transfer is generic input-reasoning rather than symbolic boundary inversion).
 4. **KC4 — Blind-Spec Mutant Leakage Gate (Hard Pre-Training Gate):** Before spending main CU (in Phase-0), if hiding specification $S$ allows base $\pi_0$ or pilot $\pi_{\text{ref}}$ to falsify **`> 15%`** of narrow-$\epsilon$ mutants, the mutant suite is **rejected and regenerated** until leakage `< 15%`.
 5. **KC5 — Spurious-Reward / Memorization Invalidation Gate:** If `Spurious-Reward Dr.GRPO` improves held-out `Z3Spec` or `PyRefute` `pass@1` by **`> +2.5 pp`** (`2506.10947` check), that split is flagged as contaminated and regenerated.
@@ -233,7 +267,7 @@ All backbones are ungated, open-weight models (`gated: False`, `apache-2.0`); `Q
 
 | Parameter | Primary `Qwen2.5-Coder-1.5B` | Cross-Family `SmolLM3-3B` | Scale `Qwen3-4B` |
 |---|---|---|---|
-| Adaptation / Precision | Full-FT `bf16` + 8-bit AdamW | LoRA `r=32, \alpha=64` `bf16` | LoRA `r=32, \alpha=64` `bf16` |
+| Adaptation / Precision | Full-FT `bf16` + 8-bit AdamW | LoRA $r=32, \alpha=64$ `bf16` | LoRA $r=32, \alpha=64$ `bf16` |
 | Learning Rate / Grad Clip | `5.0e-6` (`1.0e-5` SFT) / `1.0` | `2.0e-5` (`4.0e-5` SFT) / `1.0` | `2.0e-5` / `1.0` |
 | Steps / Prompts / Group $G$ | `100` / `16` / `8` (12,800 rollouts) | `100` / `16` / `8` | `100` / `16` / `8` |
 | Dr.GRPO Clip / $\beta_{\text{KL}}$ | `[0.20, 0.28]` / `0.0` | `[0.20, 0.28]` / `0.0` | `[0.20, 0.28]` / `0.0` |
@@ -256,7 +290,7 @@ All backbones are ungated, open-weight models (`gated: False`, `apache-2.0`); `Q
 
 ## 6. Results
 
-> **Pre-Execution Manifest Provenance Notice:** All experimental tables and figures in this section are programmatically generated from committed SHA-256 run manifests (`results/manifests/*.json`) via `scripts/analyze_results.py` and `scripts/generate_paper_figures.py`. Until the Colab GPU campaign completes and manifests are verified on disk, every unrun GPU metric is explicitly marked `[PENDING_MANIFEST]`. Zero empirical numbers are fabricated or estimated.
+> **Manifest Provenance Notice:** <!-- POPPER_VAL:results_provenance_notice -->All experimental tables and figures in this section are programmatically generated from committed SHA-256 run manifests (`results/manifests/*.json`) via `scripts/analyze_results.py`, `scripts/generate_paper_figures.py`, and `scripts/verify_paper_numbers.py --sync`. Until the Colab GPU campaign completes and manifests are verified on disk, every unrun GPU metric is explicitly marked `[PENDING_MANIFEST]`. Zero empirical numbers are fabricated or estimated.<!-- /POPPER_VAL:results_provenance_notice -->
 
 ### 6.1 Phase-0 Calibration & Pre-Training Gate Audit
 
@@ -264,16 +298,18 @@ Table 4 tracks all mandatory pre-training verification gates before main campaig
 
 **Table 4: Phase-0 Pre-Training Verification Gates.**
 
+<!-- POPPER_BLOCK:table4_phase0_gates -->
 | Gate | Requirement | Observed Value | Status |
 |---|---|---|---|
-| `Z3Spec-1000` Split Disjointness | 0% SHA-256 code overlap across 1,200 specs | `0` overlaps (`800` train / `200` ID / `200` OOD) | **PASS (Verified Locally)** |
-| `Z3Spec` Offline Blind-Heuristic Audit (`narrow`) | Low shallow/constant hit rate | `1.0%` shallow zero / `0.5%` AST-const (`id_test`) | **PASS (Verified Locally)** |
-| `PyRefute-600` Zero-Overlap Audit | 0 ID & 0 AST-hash overlaps vs. `MBPP+`/`HE+` | `0` ID / `0` hash overlaps (`485` tasks: `400` tr / `85` te) | **PASS (Verified Locally)** |
-| Live Base $\pi_0$ Blind-Spec Leakage (`KC4`) | `< 15.0%` on 100 narrow mutants ($S$ hidden) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| Live `z3_fallback_rate` (`P0-G6`) | `< 2.0%` on base $\pi_0$ synthesis | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| Completion Truncation @ `384` Tokens | `< 5.0%` (else bump to `512`) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `SmolLM3-3B` `/system_override` + `/no_think` (`P1-G6`) | Static date `01 January 2026` + `<think>\n\n</think>` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| 1.5B Full-FT `bf16` Peak VRAM & 100-Step Wall Time | Fits A100 (`< 40 GB`), `<= 40 min` lease | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
+| `Z3Spec-1000` Split Disjointness | 0% SHA-256 code overlap across 1,200 specs | `0` overlaps (`800` train / `200` ID / `200` OOD; `1,200/1,200` `z3_unsat`) | **PASS (Verified Locally)** |
+| `Z3Spec` Offline Blind-Heuristic Audit (`narrow`) | Low shallow/constant hit rate (`< 5.0%`) | `0.0%` shallow zero / `1.5%` AST-const (`id_test`, `100.0%` pure-AST) | **PASS (Verified Locally)** |
+| `PyRefute-600` Zero-Overlap Audit | 0 ID & 0 AST-hash overlaps vs. `MBPP+`/`HE+` | `0` ID / `0` hash overlaps (`487` tasks: `341` train / `146` test; `319` mutants) | **PASS (Verified Locally)** |
+| Live Base $\pi_0$ Blind-Spec Leakage (`KC4`) | `< 15.0%` on narrow mutants ($S$ hidden) | `[PENDING_MANIFEST:phase0_kc4_leakage]` | `[PENDING_MANIFEST:phase0_kc4_status]` |
+| Live `z3_fallback_rate` (`P0-G6`) | `< 2.0%` on base $\pi_0$ synthesis | `[PENDING_MANIFEST:phase0_z3_fallback]` | `[PENDING_MANIFEST:phase0_z3_fallback_status]` |
+| Completion Truncation @ `384/512` Tokens | `< 5.0%` (else bump ceiling) | `[PENDING_MANIFEST:phase0_truncation]` | `[PENDING_MANIFEST:phase0_truncation_status]` |
+| `SmolLM3-3B` `/system_override` + `/no_think` (`P1-G6`) | Static date `01 January 2026` + `<think>\n\n</think>` | `[PENDING_MANIFEST:phase0_smollm3_lock]` | `[PENDING_MANIFEST:phase0_smollm3_status]` |
+| 1.5B Full-FT `bf16` Peak VRAM & 100-Step Wall Time | Fits A100 (`< 40 GB`), `<= 40 min` lease | `[PENDING_MANIFEST:phase0_vram_walltime]` | `[PENDING_MANIFEST:phase0_vram_status]` |
+<!-- /POPPER_BLOCK:table4_phase0_gates -->
 
 ### 6.2 H1 & H4: Asymmetric Competence Inversion & Code Falsification Imitation Trap
 
@@ -281,27 +317,32 @@ Table 5 compares all primary `Qwen2.5-Coder-1.5B-Instruct` Full-FT arms on `Z3Sp
 
 **Table 5: Primary `Qwen2.5-Coder-1.5B-Instruct` Full-FT Matrix (`Z3Spec-1000`, 3-Seed Mean ± SD for Core Arms; 2-Seed for Mechanistic Controls).**
 
+<!-- POPPER_BLOCK:table5_qwen15b_matrix -->
 | Arm | Seeds | ID Syn `pass@1` (%) | ID Syn `pass@32` (%) | OOD Syn `pass@1` (%) | OOD Syn `pass@32` (%) | Narrow Ref `pass@1` (%) | Joint `T_exec` (%) | Final $D_{\text{KL}}$ | Z3 Fallback (%) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Base $\pi_0$ | 1 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `0.0000` | `[PENDING_MANIFEST]` |
-| `Forward-Only` (Dr.GRPO) | 3 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Falsify-Only` (Dr.GRPO, narrow) | 3 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Exec-Only` (Joint $S+P_\epsilon$) | 2 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Popperian-Dual` (Syn+Ref, disjoint) | 3 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Syn+Exec` (Joint Control, disjoint) | 3 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `NOPO` (`arXiv:2611.17287`) | 3 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Falsify-SFT` (H4 Imitation Trap) | 2 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Spurious-Reward` (`2506.10947`) | 1 | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
+| Base $\pi_0$ | 1 | `[PENDING_MANIFEST:q15_base_id_p1]` | `[PENDING_MANIFEST:q15_base_id_p32]` | `[PENDING_MANIFEST:q15_base_ood_p1]` | `[PENDING_MANIFEST:q15_base_ood_p32]` | `[PENDING_MANIFEST:q15_base_ref_p1]` | `[PENDING_MANIFEST:q15_base_exec]` | `0.0000` | `[PENDING_MANIFEST:q15_base_fb]` |
+| `Forward-Only` (Dr.GRPO) | 3 | `[PENDING_MANIFEST:q15_forward_only_id_p1]` | `[PENDING_MANIFEST:q15_forward_only_id_p32]` | `[PENDING_MANIFEST:q15_forward_only_ood_p1]` | `[PENDING_MANIFEST:q15_forward_only_ood_p32]` | `[PENDING_MANIFEST:q15_forward_only_ref_p1]` | `[PENDING_MANIFEST:q15_forward_only_exec]` | `[PENDING_MANIFEST:q15_forward_only_kl]` | `[PENDING_MANIFEST:q15_forward_only_fb]` |
+| `Falsify-Only` (Dr.GRPO, narrow) | 3 | `[PENDING_MANIFEST:q15_falsify_only_id_p1]` | `[PENDING_MANIFEST:q15_falsify_only_id_p32]` | `[PENDING_MANIFEST:q15_falsify_only_ood_p1]` | `[PENDING_MANIFEST:q15_falsify_only_ood_p32]` | `[PENDING_MANIFEST:q15_falsify_only_ref_p1]` | `[PENDING_MANIFEST:q15_falsify_only_exec]` | `[PENDING_MANIFEST:q15_falsify_only_kl]` | `[PENDING_MANIFEST:q15_falsify_only_fb]` |
+| `Exec-Only` (Joint $S+P_\epsilon$) | 2 | `[PENDING_MANIFEST:q15_exec_only_id_p1]` | `[PENDING_MANIFEST:q15_exec_only_id_p32]` | `[PENDING_MANIFEST:q15_exec_only_ood_p1]` | `[PENDING_MANIFEST:q15_exec_only_ood_p32]` | `[PENDING_MANIFEST:q15_exec_only_ref_p1]` | `[PENDING_MANIFEST:q15_exec_only_exec]` | `[PENDING_MANIFEST:q15_exec_only_kl]` | `[PENDING_MANIFEST:q15_exec_only_fb]` |
+| `Popperian-Dual` (Syn+Ref, disjoint) | 3 | `[PENDING_MANIFEST:q15_popperian_dual_id_p1]` | `[PENDING_MANIFEST:q15_popperian_dual_id_p32]` | `[PENDING_MANIFEST:q15_popperian_dual_ood_p1]` | `[PENDING_MANIFEST:q15_popperian_dual_ood_p32]` | `[PENDING_MANIFEST:q15_popperian_dual_ref_p1]` | `[PENDING_MANIFEST:q15_popperian_dual_exec]` | `[PENDING_MANIFEST:q15_popperian_dual_kl]` | `[PENDING_MANIFEST:q15_popperian_dual_fb]` |
+| `Syn+Exec` (Joint Control, disjoint) | 3 | `[PENDING_MANIFEST:q15_syn_exec_id_p1]` | `[PENDING_MANIFEST:q15_syn_exec_id_p32]` | `[PENDING_MANIFEST:q15_syn_exec_ood_p1]` | `[PENDING_MANIFEST:q15_syn_exec_ood_p32]` | `[PENDING_MANIFEST:q15_syn_exec_ref_p1]` | `[PENDING_MANIFEST:q15_syn_exec_exec]` | `[PENDING_MANIFEST:q15_syn_exec_kl]` | `[PENDING_MANIFEST:q15_syn_exec_fb]` |
+| `NOPO` (`arXiv:2611.17287`) | 3 | `[PENDING_MANIFEST:q15_nopo_id_p1]` | `[PENDING_MANIFEST:q15_nopo_id_p32]` | `[PENDING_MANIFEST:q15_nopo_ood_p1]` | `[PENDING_MANIFEST:q15_nopo_ood_p32]` | `[PENDING_MANIFEST:q15_nopo_ref_p1]` | `[PENDING_MANIFEST:q15_nopo_exec]` | `[PENDING_MANIFEST:q15_nopo_kl]` | `[PENDING_MANIFEST:q15_nopo_fb]` |
+| `Falsify-SFT` (H4 Imitation Trap) | 2 | `[PENDING_MANIFEST:q15_falsify_sft_id_p1]` | `[PENDING_MANIFEST:q15_falsify_sft_id_p32]` | `[PENDING_MANIFEST:q15_falsify_sft_ood_p1]` | `[PENDING_MANIFEST:q15_falsify_sft_ood_p32]` | `[PENDING_MANIFEST:q15_falsify_sft_ref_p1]` | `[PENDING_MANIFEST:q15_falsify_sft_exec]` | `[PENDING_MANIFEST:q15_falsify_sft_kl]` | `[PENDING_MANIFEST:q15_falsify_sft_fb]` |
+| `Spurious-Reward` (`2506.10947`) | 1 | `[PENDING_MANIFEST:q15_spurious_reward_id_p1]` | `[PENDING_MANIFEST:q15_spurious_reward_id_p32]` | `[PENDING_MANIFEST:q15_spurious_reward_ood_p1]` | `[PENDING_MANIFEST:q15_spurious_reward_ood_p32]` | `[PENDING_MANIFEST:q15_spurious_reward_ref_p1]` | `[PENDING_MANIFEST:q15_spurious_reward_exec]` | `[PENDING_MANIFEST:q15_spurious_reward_kl]` | `[PENDING_MANIFEST:q15_spurious_reward_fb]` |
+<!-- /POPPER_BLOCK:table5_qwen15b_matrix -->
 
 *Paired Stratified Bootstrap Contrasts (10,000 Resamples, 95% CI & Permutation $p$):*
-- Builder's Blindness ($\Delta_{\text{syn}\to\text{ref}}$ on narrow band): `[PENDING_MANIFEST]` pp (95% CI `[PENDING_MANIFEST]`, $p =$ `[PENDING_MANIFEST]`).
-- Popperian Zero-Shot Transfer (`Falsify-Only` vs. Base $\pi_0$ on Z3Spec ID `pass@1` / OOD `pass@32`): `[PENDING_MANIFEST]` / `[PENDING_MANIFEST]` pp (95% CI `[PENDING_MANIFEST]`, $p =$ `[PENDING_MANIFEST]`).
-- Causal Isolation (`Falsify-Only` vs. `Exec-Only` on Z3Spec synthesis): `[PENDING_MANIFEST]` pp (95% CI `[PENDING_MANIFEST]`, $p =$ `[PENDING_MANIFEST]`).
-- Code Falsification Imitation Trap (`Falsify-SFT` vs. Base $\pi_0$ on synthesis `pass@1` / `pass@32`): `[PENDING_MANIFEST]` / `[PENDING_MANIFEST]` pp.
 
-![Figure 1: Asymmetric Competence Inversion & Code Falsification Imitation Trap on Qwen2.5-Coder-1.5B Full-FT (`[PENDING_MANIFEST]` — generated by `scripts/generate_paper_figures.py`)](figures/fig1_asymmetric_inversion.png)
+<!-- POPPER_BLOCK:h1_h4_bootstrap_contrasts -->
+- Builder's Blindness ($\Delta_{\text{syn}\to\text{ref}}$ on narrow band): `[PENDING_MANIFEST:h1_bb_diff]` pp (95% CI `[PENDING_MANIFEST:h1_bb_ci]`, $p =$ `[PENDING_MANIFEST:h1_bb_p]`).
+- Popperian Zero-Shot Transfer (`Falsify-Only` vs. Base $\pi_0$ on Z3Spec ID `pass@1` / OOD `pass@32`): `[PENDING_MANIFEST:h1_pt_id1]` / `[PENDING_MANIFEST:h1_pt_ood32]` pp (95% CI `[PENDING_MANIFEST:h1_pt_ci]`, $p =$ `[PENDING_MANIFEST:h1_pt_p]`).
+- Causal Isolation (`Falsify-Only` vs. `Exec-Only` on Z3Spec synthesis): `[PENDING_MANIFEST:h1_fve_diff]` pp (95% CI `[PENDING_MANIFEST:h1_fve_ci]`, $p =$ `[PENDING_MANIFEST:h1_fve_p]`).
+- Code Falsification Imitation Trap (`Falsify-SFT` vs. Base $\pi_0$ on Z3Spec ID `pass@1` / OOD `pass@32`): `[PENDING_MANIFEST:h4_sft_id1]` / `[PENDING_MANIFEST:h4_sft_ood32]` pp.
+<!-- /POPPER_BLOCK:h1_h4_bootstrap_contrasts -->
 
-*Figure 1 (`paper/figures/fig1_asymmetric_inversion.png`):* 2×2 transfer asymmetry and `Falsify-SFT` imitation trap on `Qwen2.5-Coder-1.5B-Instruct` Full-FT, plotting $\Delta$ `pass@1` (Z3Spec ID), $\Delta$ `pass@32` (Z3Spec OOD), and $\Delta$ `pass@1` (narrow boundary falsification) relative to base $\pi_0$ (`[PENDING_MANIFEST]`).
+![Figure 1: Pass@k Frontier Scaling and arXiv:2610.39295 No-Free-Lunch Trade-Off on Z3Spec-1000](figures/fig1_nfl_frontier.png)
+
+*Figure 1 (`paper/figures/fig1_nfl_frontier.png`):* Unbiased `pass@k` ($k \in \{1, 4, 16, 32\}$) scaling curves on `Z3Spec-1000` ID and depth-3 OOD synthesis alongside the `arXiv:2610.39295` No-Free-Lunch trade-off panel across `Qwen2.5-Coder-1.5B-Instruct` Full-FT arms (generated deterministically from committed manifests by `scripts/generate_paper_figures.py`).
 
 ### 6.3 H2: `P0-G5` Trajectory Envelope & `arXiv:2610.39295` Pass@k NFL Diagnostics
 
@@ -309,22 +350,28 @@ Table 6 reports the full `P0-G5` trajectory-envelope evaluation across steps $\{
 
 **Table 6: `P0-G5` Trajectory Envelope & `arXiv:2610.39295` No-Free-Lunch Diagnostic (`Qwen2.5-Coder-1.5B-Instruct` Full-FT, Z3Spec OOD).**
 
-| Arm | Step 50 OOD `p@1 / p@32` (%) | Step 100 OOD `p@1 / p@32` (%) | Step 100 $D_{\text{KL}}$ | Sign-Var $V(\Delta p)$ | First Crossing $k^*$ | Spearman $\rho(p_0, \Delta p)$ | `p@32` Price / `p@1` | Hard-Half $\Delta p@32$ (pp) |
+<!-- POPPER_BLOCK:table6_nfl_trajectory -->
+| Arm | Step 50 OOD `p@1 / p@32` (%) | Step 100 OOD `p@1 / p@32` (%) | Step 100 $D_{\text{KL}}$ | Sign-Var $V(\Delta p)$ | First Crossing $k^*$ | Spearman $\rho(p_0, \Delta p)$ | `p@32` Price / `p@1` | Hard-Half $\Delta$ `p@32` (pp) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Forward-Only` (Dr.GRPO) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Popperian-Dual` (Syn+Ref) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `NOPO` (`2611.17287`) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Syn+Exec` (Control) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
+| `Forward-Only` (Dr.GRPO) | `[PENDING_MANIFEST:t6_forward_only_s50]` | `[PENDING_MANIFEST:t6_forward_only_s100]` | `[PENDING_MANIFEST:t6_forward_only_kl]` | `[PENDING_MANIFEST:t6_forward_only_sv]` | `[PENDING_MANIFEST:t6_forward_only_kstar]` | `[PENDING_MANIFEST:t6_forward_only_rho]` | `[PENDING_MANIFEST:t6_forward_only_price]` | `[PENDING_MANIFEST:t6_forward_only_hard32]` |
+| `Popperian-Dual` (Syn+Ref) | `[PENDING_MANIFEST:t6_popperian_dual_s50]` | `[PENDING_MANIFEST:t6_popperian_dual_s100]` | `[PENDING_MANIFEST:t6_popperian_dual_kl]` | `[PENDING_MANIFEST:t6_popperian_dual_sv]` | `[PENDING_MANIFEST:t6_popperian_dual_kstar]` | `[PENDING_MANIFEST:t6_popperian_dual_rho]` | `[PENDING_MANIFEST:t6_popperian_dual_price]` | `[PENDING_MANIFEST:t6_popperian_dual_hard32]` |
+| `NOPO` (`2611.17287`) | `[PENDING_MANIFEST:t6_nopo_s50]` | `[PENDING_MANIFEST:t6_nopo_s100]` | `[PENDING_MANIFEST:t6_nopo_kl]` | `[PENDING_MANIFEST:t6_nopo_sv]` | `[PENDING_MANIFEST:t6_nopo_kstar]` | `[PENDING_MANIFEST:t6_nopo_rho]` | `[PENDING_MANIFEST:t6_nopo_price]` | `[PENDING_MANIFEST:t6_nopo_hard32]` |
+| `Syn+Exec` (Control) | `[PENDING_MANIFEST:t6_syn_exec_s50]` | `[PENDING_MANIFEST:t6_syn_exec_s100]` | `[PENDING_MANIFEST:t6_syn_exec_kl]` | `[PENDING_MANIFEST:t6_syn_exec_sv]` | `[PENDING_MANIFEST:t6_syn_exec_kstar]` | `[PENDING_MANIFEST:t6_syn_exec_rho]` | `[PENDING_MANIFEST:t6_syn_exec_price]` | `[PENDING_MANIFEST:t6_syn_exec_hard32]` |
+<!-- /POPPER_BLOCK:table6_nfl_trajectory -->
 
-*`P0-G5` Envelope Pareto Audit (`Popperian-Dual @ step 100` vs. `Forward-Only` Full Envelope):*
-- Margin over full `Forward-Only` trajectory envelope (`steps {0..100}`) on OOD `pass@32` at matched `pass@1` ($\pm 2.0$ pp): `[PENDING_MANIFEST]` pp (`KC2` threshold `>= +3.0 pp`; `H2` target `>= +4.0 pp`).
-- Direct margin vs. equal-6,400-forward-rollout `Forward-Only @ step 50`: `pass@1` `[PENDING_MANIFEST]` pp, `pass@32` `[PENDING_MANIFEST]` pp.
-- Direct margin vs. KL-matched `Forward-Only` checkpoint: `pass@32` `[PENDING_MANIFEST]` pp.
-- Forward `pass@1` retention ratio (`Dual / Forward @ step 100`): `[PENDING_MANIFEST]`% (`H2` target `>= 98%`).
+*`P0-G5` Envelope Pareto Audit (`Popperian-Dual @ step 100` vs. `Forward-Only`, `NOPO`, and `Syn+Exec` Envelopes):*
 
-![Figure 2: P0-G5 Trajectory Envelope & KL-Matched Frontier (`[PENDING_MANIFEST]` — generated by `scripts/generate_paper_figures.py`)](figures/fig2_nfl_trajectory_envelope.png)
+<!-- POPPER_BLOCK:h2_envelope_audit -->
+- Margin over full `Forward-Only` trajectory envelope (`steps {0..100}`) on OOD `pass@32` at matched `pass@1` ($\pm 2.0$ pp): `[PENDING_MANIFEST:h2_m_env]` pp (`KC2` threshold `>= +3.0 pp`; `H2` target `>= +4.0 pp`).
+- Direct margin vs. equal-6,400-forward-rollout `Forward-Only @ step 50`: `pass@1` `[PENDING_MANIFEST:h2_s50_p1]` pp, `pass@32` `[PENDING_MANIFEST:h2_s50_p32]` pp.
+- Direct margin vs. KL-matched `Forward-Only` checkpoint: `pass@32` `[PENDING_MANIFEST:h2_kl_p32]` pp.
+- Direct OOD envelope margins vs. `NOPO` and `Syn+Exec`: `[PENDING_MANIFEST:h2_m_nopo]` pp (`NOPO`), `[PENDING_MANIFEST:h2_m_synexec]` pp (`Syn+Exec`).
+- Forward `pass@1` retention ratio (`Dual / Forward @ step 100`, OOD): `[PENDING_MANIFEST:h2_p1_retention]`% (`H2` target `>= 98%`).
+<!-- /POPPER_BLOCK:h2_envelope_audit -->
 
-*Figure 2 (`paper/figures/fig2_nfl_trajectory_envelope.png`):* (a) Full `(pass@1, pass@32)` trajectory envelope across steps `{0, 20, 40, 50, 75, 100}` on `Z3Spec` OOD synthesis; (b) `pass@32` versus empirical divergence $D_{\text{KL}}(\pi_0 \| \pi_t)$ verifying whether `Popperian-Dual` lies strictly above `Forward-Only`, `NOPO`, and `Syn+Exec` at every divergence budget (`[PENDING_MANIFEST]`).
+![Figure 2: P0-G5 Empirical KL vs. Pass@k Trajectory Envelopes](figures/fig2_kl_trajectory_envelope.png)
+
+*Figure 2 (`paper/figures/fig2_kl_trajectory_envelope.png`):* `P0-G5` trajectory-envelope control across intermediate checkpoints `steps {0, 20, 40, 50, 75, 100}` on `Z3Spec-1000` OOD synthesis, plotting `(pass@1, pass@32)` trajectories and empirical on-policy reverse divergence $D_{\text{KL}}(\pi_t \Vert \pi_0)$ against `Forward-Only`, `NOPO`, and `Syn+Exec` (generated deterministically by `scripts/generate_paper_figures.py`).
 
 ### 6.4 H3: Non-Monotonic Failure-Measure $\epsilon$ Phase Transition
 
@@ -332,15 +379,17 @@ Table 7 isolates how training-time mutant failure-set measure $\epsilon$ control
 
 **Table 7: H3 Failure-Measure $\epsilon$ Phase Transition (`Qwen2.5-Coder-1.5B-Instruct` Full-FT, `Falsify-Only Dr.GRPO`).**
 
+<!-- POPPER_BLOCK:table7_epsilon_phase -->
 | $\epsilon$-Band | Certified Train $\epsilon$ Band | Mean Zero-Var Group Frac ($\sigma_R = 0$) | Final Narrow Ref `pass@1` (%) | Zero-Shot ID Syn $\Delta$ `pass@1` (pp) | Zero-Shot OOD Syn $\Delta$ `pass@32` (pp) | Narrow vs. Band $\Delta$ (95% CI) |
 |---|---|---:|---:|---:|---:|---|
-| `coarse` | $[0.15, 0.40]$ | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `narrow` *(primary)* | $[0.005, 0.02]$ | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | Reference |
-| `ultra_thin` | $(0, 0.002)$ | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
+| `coarse` | $[0.15, 0.40]$ | `[PENDING_MANIFEST:t7_falsify_coarse_zvar]` | `[PENDING_MANIFEST:t7_falsify_coarse_ref]` | `[PENDING_MANIFEST:t7_falsify_coarse_d_id1]` | `[PENDING_MANIFEST:t7_falsify_coarse_d_ood32]` | `[PENDING_MANIFEST:t7_falsify_coarse_contrast]` |
+| `narrow` *(primary)* | $[0.005, 0.02]$ | `[PENDING_MANIFEST:t7_falsify_only_zvar]` | `[PENDING_MANIFEST:t7_falsify_only_ref]` | `[PENDING_MANIFEST:t7_falsify_only_d_id1]` | `[PENDING_MANIFEST:t7_falsify_only_d_ood32]` | Reference |
+| `ultra_thin` | $(0, 0.002)$ | `[PENDING_MANIFEST:t7_falsify_ultrathin_zvar]` | `[PENDING_MANIFEST:t7_falsify_ultrathin_ref]` | `[PENDING_MANIFEST:t7_falsify_ultrathin_d_id1]` | `[PENDING_MANIFEST:t7_falsify_ultrathin_d_ood32]` | `[PENDING_MANIFEST:t7_falsify_ultrathin_contrast]` |
+<!-- /POPPER_BLOCK:table7_epsilon_phase -->
 
-![Figure 3: H3 Failure-Measure Phase Transition & Pass@k Scaling Curves (`[PENDING_MANIFEST]` — generated by `scripts/generate_paper_figures.py`)](figures/fig3_epsilon_and_passk.png)
+![Figure 3: Mechanistic Ablations — Failure-Measure Epsilon Bands, Joint T_exec Control, SFT Imitation Trap, and Spurious-Reward Probe](figures/fig3_mechanistic_ablations.png)
 
-*Figure 3 (`paper/figures/fig3_epsilon_and_passk.png`):* (a) Non-monotonic zero-shot synthesis transfer across certified `coarse`, `narrow`, and `ultra_thin` $\epsilon$-bands; (b) `Z3Spec` OOD `pass@k` scaling curves ($k \in \{1, 4, 16, 32\}$) displaying `arXiv:2610.39295` crossover behavior (`[PENDING_MANIFEST]`).
+*Figure 3 (`paper/figures/fig3_mechanistic_ablations.png`):* Mechanistic causal controls on `Qwen2.5-Coder-1.5B-Instruct` Full-FT: non-monotonic zero-shot synthesis transfer across certified `coarse`, `narrow`, and `ultra_thin` $\epsilon$-bands (`H3`), prompt-matched Joint $\mathcal{T}_{\text{exec}}$ isolation (`H1`), `Falsify-SFT` imitation trap (`H4`), and the `arXiv:2506.10947` `Spurious-Reward` probe (`KC5`) (generated deterministically by `scripts/generate_paper_figures.py`).
 
 ### 6.5 Cross-Family Replication, Scale Check, `PyRefute-600`, and Public OOD Transfer
 
@@ -348,39 +397,50 @@ Table 8 evaluates cross-family generality on `HuggingFaceTB/SmolLM3-3B` (`/no_th
 
 **Table 8: Cross-Family, Scale, `PyRefute-600`, and Public Zero-Shot OOD Transfer.**
 
+<!-- POPPER_BLOCK:table8_cross_family_ood -->
 | Model / Env | Arm | Z3 ID `p@1` (%) | Z3 OOD `p@32` (%) | `PyRefute` Test `p@1` (%) | `HumanEval+` `p@1 / p@8` (%) | `MBPP+` `p@1 / p@8` (%) | `CRUXEval-I` (%) | `CRUXEval-O` (%) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `Qwen2.5-Coder-1.5B` (Z3Spec) | Base $\pi_0$ | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Forward-Only` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Falsify-Only` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Popperian-Dual` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Syn+Exec` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen2.5-Coder-1.5B` (`PyRefute`) | `Forward-Only` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen2.5-Coder-1.5B` (`PyRefute`) | `Popperian-Dual` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `SmolLM3-3B` (`/no_think`, LoRA) | Base $\pi_0$ | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `SmolLM3-3B` (`/no_think`, LoRA) | `Forward-Only` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `SmolLM3-3B` (`/no_think`, LoRA) | `Falsify-Only` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `SmolLM3-3B` (`/no_think`, LoRA) | `Popperian-Dual` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `SmolLM3-3B` (`/no_think`, LoRA) | `NOPO` / `Syn+Exec` / `SFT` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| `Qwen3-4B` (`/no_think`, LoRA) | Base / `Forward` / `Dual` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
+| `Qwen2.5-Coder-1.5B` (Z3Spec) | Base $\pi_0$ | `[PENDING_MANIFEST:t8_qwen15b_base_id1]` | `[PENDING_MANIFEST:t8_qwen15b_base_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_base_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_base_he]` | `[PENDING_MANIFEST:t8_qwen15b_base_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_base_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_base_cruxo]` |
+| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Forward-Only` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_id1]` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_he]` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_forward_only_cruxo]` |
+| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Falsify-Only` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_id1]` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_he]` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_falsify_only_cruxo]` |
+| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Popperian-Dual` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_id1]` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_he]` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_popperian_dual_cruxo]` |
+| `Qwen2.5-Coder-1.5B` (Z3Spec) | `Syn+Exec` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_id1]` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_he]` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_syn_exec_cruxo]` |
+| `Qwen2.5-Coder-1.5B` (`PyRefute`) | `Forward-Only` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_id1]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_he]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_forward_cruxo]` |
+| `Qwen2.5-Coder-1.5B` (`PyRefute`) | `Popperian-Dual` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_id1]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_ood32]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_pr1]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_he]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_mbpp]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_cruxi]` | `[PENDING_MANIFEST:t8_qwen15b_pyrefute_dual_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | Base $\pi_0$ | `[PENDING_MANIFEST:t8_smollm3_3b_base_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_base_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_base_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_base_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_base_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_base_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_base_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | `Forward-Only` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_forward_only_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | `Falsify-Only` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_only_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | `Popperian-Dual` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_popperian_dual_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | `NOPO` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_nopo_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | `Syn+Exec` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_syn_exec_cruxo]` |
+| `SmolLM3-3B` (`/no_think`, LoRA) | `Falsify-SFT` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_id1]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_ood32]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_pr1]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_he]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_mbpp]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_cruxi]` | `[PENDING_MANIFEST:t8_smollm3_3b_falsify_sft_cruxo]` |
+| `Qwen3-4B` (`/no_think`, LoRA) | Base $\pi_0$ | `[PENDING_MANIFEST:t8_qwen3_4b_base_id1]` | `[PENDING_MANIFEST:t8_qwen3_4b_base_ood32]` | `[PENDING_MANIFEST:t8_qwen3_4b_base_pr1]` | `[PENDING_MANIFEST:t8_qwen3_4b_base_he]` | `[PENDING_MANIFEST:t8_qwen3_4b_base_mbpp]` | `[PENDING_MANIFEST:t8_qwen3_4b_base_cruxi]` | `[PENDING_MANIFEST:t8_qwen3_4b_base_cruxo]` |
+| `Qwen3-4B` (`/no_think`, LoRA) | `Forward-Only` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_id1]` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_ood32]` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_pr1]` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_he]` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_mbpp]` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_cruxi]` | `[PENDING_MANIFEST:t8_qwen3_4b_forward_only_cruxo]` |
+| `Qwen3-4B` (`/no_think`, LoRA) | `Popperian-Dual` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_id1]` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_ood32]` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_pr1]` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_he]` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_mbpp]` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_cruxi]` | `[PENDING_MANIFEST:t8_qwen3_4b_popperian_dual_cruxo]` |
+<!-- /POPPER_BLOCK:table8_cross_family_ood -->
 
-![Figure 4: Cross-Family Replication, Scale Check, and Public OOD Transfer (`[PENDING_MANIFEST]` — generated by `scripts/generate_paper_figures.py`)](figures/fig4_cross_family_and_ood.png)
+![Figure 4: Cross-Family Replication, Scale Check, and Real-Python OOD Transfer](figures/fig4_cross_family_and_ood_transfer.png)
 
-*Figure 4 (`paper/figures/fig4_cross_family_and_ood.png`):* (a) Cross-family (`SmolLM3-3B`) and scale (`Qwen3-4B`) replication on `Z3Spec` OOD $\Delta$ `pass@32`; (b) zero-shot public OOD transfer across `HumanEval+`, `MBPP+`, `CRUXEval-I`, and `CRUXEval-O` on primary 1.5B (`[PENDING_MANIFEST]`).
+*Figure 4 (`paper/figures/fig4_cross_family_and_ood_transfer.png`):* (a) Cross-family (`SmolLM3-3B`) and scale (`Qwen3-4B`) replication on `Z3Spec-1000` OOD $\Delta$ `pass@32`; (b) real-Python `PyRefute-600` and zero-shot public OOD transfer across `HumanEval+`, `MBPP+`, `CRUXEval-I`, and `CRUXEval-O` (generated deterministically by `scripts/generate_paper_figures.py`).
 
 ### 6.6 Pre-Registered Hypothesis & Kill-Criterion Scorecard
 
 **Table 9: Verbatim Pre-Registered Verdict Ledger (`scripts/analyze_results.py`).**
 
+<!-- POPPER_BLOCK:table9_verdict_ledger -->
 | ID | Pre-Registered Claim / Gate | Quantitative Criterion | Observed Evidence | Verdict |
 |---|---|---|---|---|
-| **H1 / KC1** | Asymmetric Competence Inversion | `Falsify-Only` beats $\pi_0$ by `>= +2.0 pp` (95% CI $> 0$) AND `Exec-Only` by `>= +1.5 pp`; $\Delta_{\text{syn}\to\text{ref}} \le 0$ | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| **H2 / KC2** | `P0-G5` NFL Trajectory Envelope Escape | `Popperian-Dual` beats full `Forward-Only` envelope (`steps {0..100}` + step 50 + KL-matched) by `>= +3.0 pp` `pass@32` AND dominates `NOPO` & `Syn+Exec` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| **H3 / KC3** | Failure-Measure $\epsilon$ Phase Transition | `narrow` beats `coarse` by `>= +2.0 pp` on $\Delta_{\text{ref}\to\text{syn}}$; `ultra_thin` collapses | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| **H4** | SFT Imitation Trap & Real-Python OOD | `Falsify-SFT <= -10 pp` synthesis vs. $\pi_0$; `PyRefute` + `HE+`/`MBPP+`/`CRUXEval` transfer | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| **KC4** | Live Blind-Spec Leakage Gate | Base $\pi_0$ blind narrow falsification `< 15.0%` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| **KC5** | Spurious-Reward Invalidation Gate | `Spurious-Reward` gain `<= +2.5 pp` on held-out `pass@1` | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
-| **KC6** | Cross-Family Generality Gate | H1/H2 replicate directionally on `SmolLM3-3B` (`/no_think`) | `[PENDING_MANIFEST]` | `[PENDING_MANIFEST]` |
+| **H1** | Asymmetric Competence Inversion | Forward lifts ID `pass@1` with $\Delta_{\text{syn}\to\text{ref}} \le 0$; `Falsify-Only` `>= +4.0 pp` vs. $\pi_0$ (95% CI $> 0$) and `>= +2.5 pp` vs. `Exec-Only` | `[PENDING_MANIFEST:verdict_H1_obs]` | `[PENDING_MANIFEST:verdict_H1_status]` |
+| **KC1** | Kill Gate for H1 (Zero-Shot Transfer) | `Falsify-Only` beats $\pi_0$ by `>= +2.0 pp` (95% CI $> 0$) on `Z3Spec` or public OOD AND beats `Exec-Only` by `>= +1.5 pp` | `[PENDING_MANIFEST:verdict_KC1_obs]` | `[PENDING_MANIFEST:verdict_KC1_status]` |
+| **H2** | `P0-G5` NFL Trajectory Envelope Escape | Survives `KC2`; retains `>= 98%` Forward `pass@1`; OOD `pass@32` $> \pi_0$ and `>= +4.0 pp` over full `Forward-Only` envelope | `[PENDING_MANIFEST:verdict_H2_obs]` | `[PENDING_MANIFEST:verdict_H2_status]` |
+| **KC2** | Kill Gate for H2 (Trajectory Envelope) | `Popperian-Dual` beats full `Forward-Only` envelope (`steps {0..100}` + step 50 + KL-matched) by `>= +3.0 pp` OOD `pass@32` AND dominates `NOPO` & `Syn+Exec` | `[PENDING_MANIFEST:verdict_KC2_obs]` | `[PENDING_MANIFEST:verdict_KC2_status]` |
+| **H3** | Failure-Measure $\epsilon$ Phase Transition | `narrow` beats `coarse` by `>= +3.0 pp` on $\Delta_{\text{ref}\to\text{syn}}$ AND `ultra_thin` collapses below `narrow` | `[PENDING_MANIFEST:verdict_H3_obs]` | `[PENDING_MANIFEST:verdict_H3_status]` |
+| **KC3** | Kill Gate for H3 (Boundary Width) | `narrow` $[0.005, 0.02]$ beats `coarse` $[0.15, 0.40]$ by `>= +2.0 pp` on $\Delta_{\text{ref}\to\text{syn}}$ | `[PENDING_MANIFEST:verdict_KC3_obs]` | `[PENDING_MANIFEST:verdict_KC3_status]` |
+| **H4** | SFT Imitation Trap & Real-Python OOD | `Falsify-SFT <= -10.0 pp` synthesis vs. $\pi_0$ while RLVR preserves support; positive `PyRefute-600` & `HE+`/`MBPP+`/`CRUXEval` transfer | `[PENDING_MANIFEST:verdict_H4_obs]` | `[PENDING_MANIFEST:verdict_H4_status]` |
+| **KC4** | Live Blind-Spec Leakage Gate (Phase-0) | Base $\pi_0$ blind narrow falsification `< 15.0%` | `[PENDING_MANIFEST:verdict_KC4_obs]` | `[PENDING_MANIFEST:verdict_KC4_status]` |
+| **KC5** | Spurious-Reward Invalidation Gate | `Spurious-Reward` gain `<= +2.5 pp` on held-out `pass@1` (`arXiv:2506.10947`) | `[PENDING_MANIFEST:verdict_KC5_obs]` | `[PENDING_MANIFEST:verdict_KC5_status]` |
+| **KC6** | Cross-Family Generality Gate | H1/H2 replicate directionally on `HuggingFaceTB/SmolLM3-3B` (`/no_think`) | `[PENDING_MANIFEST:verdict_KC6_obs]` | `[PENDING_MANIFEST:verdict_KC6_status]` |
+<!-- /POPPER_BLOCK:table9_verdict_ledger -->
 
 ---
 
@@ -389,13 +449,21 @@ Table 8 evaluates cross-family generality on `HuggingFaceTB/SmolLM3-3B` (`/no_th
 ### 7.1 Limitations
 
 1. **Specification Requirement for Training-Time Mutants:** Constructing certified $(S, P_\epsilon)$ falsification pairs requires an executable reference or formal SMT specification during RL training. While our real-Python `PyRefute-600` experiments show that ordinary reference solutions plus frozen Hypothesis tests suffice without SMT formulas, extending inverse boundary falsification to under-specified or interactive software repositories without reference oracles remains open work.
-2. **Scope of Procedural SMT vs. Arbitrary Heap Programs:** `Z3Spec-1000` focuses on pure integer and 8-bit bitvector functions over bounded Cartesian grids ($|\mathcal{X}| \le 65{,}536$) so failure-set measures $\epsilon$ can be certified with exact zero-error enumeration. While `PyRefute-600` and public OOD benchmarks (`HumanEval+`, `MBPP+`, `CRUXEval`) test strings, lists, and richer Python semantics, `PyRefute-600`'s strict zero-leakage and primitive-type filter yields 485 clean tasks (79 with bounded-failure single-operator mutants), and arbitrary heap-mutating or stateful object graphs remain outside our scope.
+2. **Scope of Procedural SMT vs. Arbitrary Heap Programs:** `Z3Spec-1000` focuses on pure integer and 8-bit bitvector functions over bounded Cartesian grids ($|\mathcal{X}| \le 65{,}536$) so failure-set measures $\epsilon$ can be certified with exact zero-error enumeration. While `PyRefute-600` and public OOD benchmarks (`HumanEval+`, `MBPP+`, `CRUXEval`) test strings, lists, and richer Python semantics, `PyRefute-600`'s strict zero-leakage and primitive-type filter yields 487 verified tasks (341 train / 146 test; 319 with bounded-failure single-site AST mutants), and arbitrary heap-mutating or stateful object graphs remain outside our scope.
 3. **128-Vector Fallback Completeness vs. Zero-False-Negative Soundness:** When a candidate program uses valid Python idioms outside the Z3 AST subset (or exceeds 200 ms), the 128-vector stratified fallback guarantees zero false negatives for valid code, but is strictly an under-approximation of full formal equivalence; we therefore gate `z3_fallback_rate < 2%` in Phase-0 and log it at every training and evaluation step.
 4. **Model Scale & Single-Turn Regime:** Our compute envelope (`246.0 CU`) covers 1.5B–4B open-weight models in single-turn generation (`max_completion_tokens = 384`, or `512` if truncation $\ge 5\%$). Whether larger reasoning models (`>= 32B`) or multi-turn verifier-in-the-loop agents exhibit stronger or weaker forward/inverse asymmetry requires future investigation.
 
 ### 7.2 Reproducibility & Privacy Statement
 
-Every environment, training algorithm, evaluation metric, and statistical test is implemented in open, unit-tested Python (`src/popper/`), verified locally prior to any GPU spend via `pytest` across five test suites (Z3 equivalence and exact Python floor-div/mod soundness, root-safe sandbox escape resistance, automated 0% task-ID and AST-hash overlap with `MBPP+`/`HumanEval+`, `SmolLM3-3B` `/no_think` zero-drift formatting and Dr.GRPO/NOPO analytical scale invariance, and unbiased `pass@k` / `2610.39295` / paired bootstrap calibration). Every experimental run emits a deterministic JSON manifest (`results/manifests/<run_id>.json`) carrying `git_sha`, `seed`, `model_id`, `arm`, `gpu_type`, `cu_spent`, `per_item_outcomes`, and an embedded `content_sha256` digest, validated against a strict zero-PII privacy filter (`src/popper/analysis/manifest.py`) that blocks personal emails, API keys, and tokens from ever entering committed artifacts. All paper tables and figures (`paper/figures/fig1_*.png` through `fig4_*.png`) regenerate deterministically from committed manifests via `scripts/analyze_results.py` and `scripts/generate_paper_figures.py`.
+Every environment, training algorithm, evaluation metric, and statistical test is implemented in open, unit-tested Python (`src/popper/`), verified locally prior to any GPU spend via `pytest` across five test suites (Z3 equivalence and exact Python floor-div/mod soundness, root-safe sandbox escape resistance, automated 0% task-ID and AST-hash overlap with `MBPP+`/`HumanEval+`, `SmolLM3-3B` `/no_think` zero-drift formatting and Dr.GRPO/NOPO analytical scale invariance, and unbiased `pass@k` / `2610.39295` / paired bootstrap calibration). Every experimental run emits a deterministic JSON manifest (`results/manifests/<run_id>.json`) carrying `git_sha`, `seed`, `model_id`, `arm`, `gpu_type`, `cu_spent`, `per_item_outcomes`, and an embedded `content_sha256` digest, validated against a strict zero-PII privacy filter (`src/popper/analysis/manifest.py`) that blocks personal emails, API keys, and tokens from ever entering committed artifacts. All paper tables, inline numbers, and figures (`paper/figures/fig1_*.png` through `fig4_*.png`) regenerate and verify deterministically from committed manifests via `scripts/analyze_results.py`, `scripts/generate_paper_figures.py`, and `scripts/verify_paper_numbers.py --sync` / `--check`.
+
+**Table 10: Committed Run Manifest SHA-256 Ledger (`results/manifests/*.json`, Verified by `scripts/verify_paper_numbers.py`).**
+
+<!-- POPPER_BLOCK:manifest_sha256_ledger -->
+| Run ID | File | Model | Arm | Seed | GPU | CU | Canonical `content_sha256` |
+|---|---|---|---|---:|---|---:|---|
+| `[PENDING_MANIFEST:manifest_ledger]` | `results/manifests/*.json` | — | — | — | — | — | `[PENDING_MANIFEST:manifest_sha256]` |
+<!-- /POPPER_BLOCK:manifest_sha256_ledger -->
 
 ### 7.3 Ethical Considerations & Explicit Non-Claims
 
