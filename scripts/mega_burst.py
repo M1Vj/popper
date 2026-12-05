@@ -316,7 +316,7 @@ def main() -> int:
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
     parser.add_argument("--max-completion-tokens", type=int, default=320)
     parser.add_argument("--max-rounds", type=int, default=40)
-    parser.add_argument("--burst-limit-sec", type=int, default=2280)
+    parser.add_argument("--burst-limit-sec", type=int, default=2340)
     parser.add_argument(
         "--lease-broker",
         default=os.environ.get("POPPER_COLAB_LEASE_BROKER", ""),
@@ -388,7 +388,7 @@ def main() -> int:
                 "--sync-down-local",
                 str(MANIFEST_DIR),
                 "--timeout",
-                "2700",
+                "3000",
             ]
             print(
                 f"[{args.worker_name}] ROUND {round_num}/{args.max_rounds} on {req_gpu} "

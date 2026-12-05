@@ -1354,19 +1354,19 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = 4
         logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
-        # L4 (24 GB, bf16): 1.5B fits full 128 rollout batch in ONE pass & 256 syn / 128 ref eval;
-        # micro_bs=12 with chunk_tokens=64 keeps peak VRAM ~10.5 GB while cutting step backward passes!
+        # L4 (24 GB, bf16): 1.5B fits 128 rollout / 256 syn / 128 ref eval;
+        # disabling gradient_checkpointing on 1.5B (peak ~13-15GB/22GB at micro_bs=6/4) cuts trn by ~40%!
         gen_bs = min(gen_bs, 128 if is_small_model else 64)
         eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 192)
         ref_eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 96)
-        default_micro_bs = 12 if is_small_model else 8
+        default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 8
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
-        # A100-40GB: 128 rollout / 256 eval fits easily for both 1.5B and 3B-4B; LoRA 3B fits micro_bs=16!
+        # A100-40GB: 128 rollout / 256 eval; no grad-ckpt on 1.5B (micro_bs=12) cuts trn by ~40%!
         gen_bs = min(gen_bs, 128)
         eval_gen_bs = min(eval_gen_bs, 256)
         ref_eval_gen_bs = min(eval_gen_bs, 256)
-        default_micro_bs = 16 if (is_small_model or use_lora) else 8
+        default_micro_bs = 12 if is_small_model else (16 if use_lora else 8)
         logprob_chunk_tokens = 128
     else:
         ref_eval_gen_bs = eval_gen_bs
@@ -1435,12 +1435,16 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             p.requires_grad_(False)
         print(f"[popper] Loaded frozen ref_model on device_map={ref_device_map}")
 
-    # Enable gradient checkpointing + disable KV cache during training for BOTH Full-FT and LoRA!
+    # Disable KV cache during training; skip gradient checkpointing on 1.5B when VRAM >= 22 GB
+    # (peak ~13-15 GB on L4 at micro_bs=6/4, ~40% faster backward!), enable for 3B/4B & T4!
+    use_grad_ckpt = not (is_small_model and vram_gb >= 22.0)
     if arm != "base_eval":
         model.config.use_cache = False
-        model.gradient_checkpointing_enable()
-        if use_lora:
-            model.enable_input_require_grads()
+        if use_grad_ckpt:
+            model.gradient_checkpointing_enable()
+            if use_lora:
+                model.enable_input_require_grads()
+        print(f"[popper] Gradient checkpointing: {use_grad_ckpt}", flush=True)
 
     # Fixed 48-prompt probe set for true on-policy reverse KL D_KL(pi_t || pi_0)
     probe_specs = id_specs[:48]
