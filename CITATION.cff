@@ -4,7 +4,9 @@ title: "POPPER: The Falsification Inversion — Why Training LLMs to Refute Prog
 type: software
 authors:
   - family-names: "Mabansag"
-    given-names: "Vj"
+    given-names: "Vj Formaran"
+    alias: "M1Vj"
+    orcid: "https://orcid.org/0009-0003-3716-3129"
 version: "0.1.0"
 date-released: "2026-12-04"
 license: "MIT"
