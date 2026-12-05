@@ -462,8 +462,8 @@ def main() -> int:
         for p in model.parameters():
             if p.requires_grad:
                 p.data = p.data.float()
-    if vram_gb < 22.0:
-        model.gradient_checkpointing_enable()
+    if vram_gb < 70.0:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.config.use_cache = False
 
     model.train()

@@ -1376,20 +1376,19 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = 4
         logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
-        # L4 (24 GB, bf16): 1.5B fits 128 rollout / 256 syn / 128 ref eval;
         # NVIDIA L4 (22 GB, bf16): bs=64 avoids batch-straggler decode stalls while saturating L4 bandwidth;
-        # disabling gradient_checkpointing on 1.5B (peak ~13-15GB/22GB at micro_bs=6/4) cuts trn by ~40%!
+        # gradient_checkpointing keeps peak VRAM ~13-15 GB/22 GB safely across all 1.5B & 3B/4B arms!
         gen_bs = min(gen_bs, 64)
         eval_gen_bs = min(eval_gen_bs, 64)
         ref_eval_gen_bs = min(eval_gen_bs, 64)
-        default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 8
+        default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 4
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
-        # A100-40GB: 128 rollout / 128 eval (reduces stragglers vs 256); no grad-ckpt on 1.5B (micro_bs=12)!
+        # A100-40GB: 128 rollout / 128 eval; gradient_checkpointing keeps peak VRAM ~16-20 GB/40 GB!
         gen_bs = min(gen_bs, 128)
         eval_gen_bs = min(eval_gen_bs, 128)
         ref_eval_gen_bs = min(eval_gen_bs, 128)
-        default_micro_bs = 12 if is_small_model else (16 if use_lora else 8)
+        default_micro_bs = (8 if arm == "nopo" else 12) if is_small_model else (8 if use_lora else 4)
         logprob_chunk_tokens = 128
     else:
         ref_eval_gen_bs = eval_gen_bs
@@ -1458,13 +1457,13 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             p.requires_grad_(False)
         print(f"[popper] Loaded frozen ref_model on device_map={ref_device_map}")
 
-    # Disable KV cache during training; skip gradient checkpointing on 1.5B when VRAM >= 22 GB
-    # (peak ~13-15 GB on L4 at micro_bs=6/4, ~40% faster backward!), enable for 3B/4B & T4!
-    use_grad_ckpt = not (is_small_model and vram_gb >= 22.0)
+    # Disable KV cache during training; ALWAYS enable gradient checkpointing when VRAM < 70 GB
+    # (Full-FT 1.5B w/o grad_ckpt hits 39.5 GB OOM on A100-40GB at micro_bs=12; with grad_ckpt peaks ~12-18 GB!).
+    use_grad_ckpt = vram_gb < 70.0
     if arm != "base_eval":
         model.config.use_cache = False
         if use_grad_ckpt:
-            model.gradient_checkpointing_enable()
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             if use_lora:
                 model.enable_input_require_grads()
         print(f"[popper] Gradient checkpointing: {use_grad_ckpt}", flush=True)
@@ -2056,86 +2055,100 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         t_trn0 = time.perf_counter()
         log_this_step = (step in (1, 2, 5)) or (step % 10 == 0) or (step in eval_steps)
 
-        # Policy update over VRAM-scaled micro-batches (exact length-unbiased normalization)
+        # Policy update over VRAM-scaled micro-batches (exact length-unbiased normalization + OOM auto-backoff!)
         model.train()
-        optimizer.zero_grad()
         n_total = len(prompts_rep)
-        entropies: list[float] = []
-        loss_val = 0.0
-
         dev = next(model.parameters()).device
         adv_t = torch.tensor(advantages, dtype=torch.float32, device=dev)
         rew_t = torch.tensor(rewards, dtype=torch.float32, device=dev)
         p_pos_t = torch.tensor(p_pos_list, dtype=torch.float32, device=dev)
 
-        did_backward = False
-        for start_mb in range(0, n_total, micro_bs):
-            end_mb = min(n_total, start_mb + micro_bs)
-            sl = slice(start_mb, end_mb)
-            p_ids_mb = prompt_ids_rep[sl]
-            c_ids_mb = comp_ids_rep[sl]
-            mb_adv = adv_t[sl]
-            mb_rew = rew_t[sl]
-            mb_p_pos = p_pos_t[sl]
-            mb_scale = float(end_mb - start_mb) / float(max(1, n_total))
+        while True:
+            optimizer.zero_grad(set_to_none=True)
+            entropies: list[float] = []
+            loss_val = 0.0
+            did_backward = False
+            try:
+                for start_mb in range(0, n_total, micro_bs):
+                    end_mb = min(n_total, start_mb + micro_bs)
+                    sl = slice(start_mb, end_mb)
+                    p_ids_mb = prompt_ids_rep[sl]
+                    c_ids_mb = comp_ids_rep[sl]
+                    mb_adv = adv_t[sl]
+                    mb_rew = rew_t[sl]
+                    mb_p_pos = p_pos_t[sl]
+                    mb_scale = float(end_mb - start_mb) / float(max(1, n_total))
 
-            # Skip inactive microbatches cleanly to save GPU time (safe even when micro_bs < group_size!)
-            if arm != "nopo" and float(mb_adv.abs().max().item()) < 1e-8:
-                continue
-            if arm == "nopo":
-                has_active_neg = bool(((mb_rew < 0.5) & (mb_p_pos > 0.0)).any().item())
-                if not has_active_neg:
+                    # Skip inactive microbatches cleanly to save GPU time (safe even when micro_bs < group_size!)
+                    if arm != "nopo" and float(mb_adv.abs().max().item()) < 1e-8:
+                        continue
+                    if arm == "nopo":
+                        has_active_neg = bool(((mb_rew < 0.5) & (mb_p_pos > 0.0)).any().item())
+                        if not has_active_neg:
+                            continue
+
+                    tok_lp, mask, ent = _compute_token_logprobs(
+                        model,
+                        tokenizer,
+                        prompt_id_lists=p_ids_mb,
+                        completion_id_lists=c_ids_mb,
+                        requires_grad=True,
+                        chunk_tokens=logprob_chunk_tokens,
+                        compute_entropy=log_this_step,
+                    )
+                    if log_this_step:
+                        entropies.append(ent)
+                    if arm == "nopo":
+                        lp_ref, _ = _compute_ref_logprobs(
+                            model,
+                            ref_model,
+                            use_lora,
+                            tokenizer,
+                            prompt_id_lists=p_ids_mb,
+                            completion_id_lists=c_ids_mb,
+                        )
+                        t_min = min(tok_lp.shape[1], lp_ref.shape[1])
+                        loss = (
+                            torch_nopo_step_loss(
+                                tok_lp[:, :t_min],
+                                lp_ref[:, :t_min],
+                                mb_rew,
+                                mask[:, :t_min],
+                                p_pos=mb_p_pos,
+                                max_completion_tokens=max_completion_tokens,
+                                beta=1.0,
+                            )
+                            * mb_scale
+                        )
+                    else:
+                        loss = (
+                            torch_dr_grpo_step_loss(
+                                tok_lp,
+                                tok_lp.detach(),
+                                mb_adv,
+                                mask,
+                                max_completion_tokens=max_completion_tokens,
+                                clip_low=0.2,
+                                clip_high=0.28,
+                            )
+                            * mb_scale
+                        )
+                    loss.backward()
+                    loss_val += float(loss.item())
+                    did_backward = True
+                break
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and micro_bs > 1:
+                    micro_bs = max(1, micro_bs // 2)
+                    optimizer.zero_grad(set_to_none=True)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    print(
+                        f"[popper] Training OOM at step {step} -> backing off micro_bs to {micro_bs} & retrying",
+                        flush=True,
+                    )
                     continue
-
-            tok_lp, mask, ent = _compute_token_logprobs(
-                model,
-                tokenizer,
-                prompt_id_lists=p_ids_mb,
-                completion_id_lists=c_ids_mb,
-                requires_grad=True,
-                chunk_tokens=logprob_chunk_tokens,
-                compute_entropy=log_this_step,
-            )
-            if log_this_step:
-                entropies.append(ent)
-            if arm == "nopo":
-                lp_ref, _ = _compute_ref_logprobs(
-                    model,
-                    ref_model,
-                    use_lora,
-                    tokenizer,
-                    prompt_id_lists=p_ids_mb,
-                    completion_id_lists=c_ids_mb,
-                )
-                t_min = min(tok_lp.shape[1], lp_ref.shape[1])
-                loss = (
-                    torch_nopo_step_loss(
-                        tok_lp[:, :t_min],
-                        lp_ref[:, :t_min],
-                        mb_rew,
-                        mask[:, :t_min],
-                        p_pos=mb_p_pos,
-                        max_completion_tokens=max_completion_tokens,
-                        beta=1.0,
-                    )
-                    * mb_scale
-                )
-            else:
-                loss = (
-                    torch_dr_grpo_step_loss(
-                        tok_lp,
-                        tok_lp.detach(),
-                        mb_adv,
-                        mask,
-                        max_completion_tokens=max_completion_tokens,
-                        clip_low=0.2,
-                        clip_high=0.28,
-                    )
-                    * mb_scale
-                )
-            loss.backward()
-            loss_val += float(loss.item())
-            did_backward = True
+                raise
 
         grad_norm = 0.0
         if did_backward:
