@@ -363,9 +363,29 @@ def test_zero_pii_and_zero_secrets_in_packaging_and_ci_files() -> None:
         REPO_ROOT / "LICENSE",
         REPO_ROOT / ".github" / "workflows" / "ci.yml",
     )
+    local_prefix = "/" + "Users" + "/"
     for path in files:
         text = path.read_text(encoding="utf-8")
         assert check_manifest_privacy(text) == [], f"Privacy gate hit in {path.name}"
         assert not email_re.search(text), f"Email address found in {path.name}"
+        assert local_prefix not in text, f"Hardcoded local user path found in {path.name}"
+        for pat in extra_secret_re:
+            assert not pat.search(text), f"Secret pattern {pat.pattern} found in {path.name}"
+
+
+def test_zero_pii_zero_secrets_and_zero_hardcoded_user_paths_in_tests() -> None:
+    """Confirm all test modules remain free of PII, secrets, and hardcoded local home paths."""
+    email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+    extra_secret_re = (
+        re.compile(r"AKIA[0-9A-Z]{16}"),
+        re.compile(r"hf_[A-Za-z0-9]{20,}"),
+        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    )
+    local_prefix = "/" + "Users" + "/"
+    for path in sorted((REPO_ROOT / "tests").glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        assert check_manifest_privacy(text) == [], f"Privacy gate hit in {path.name}"
+        assert not email_re.search(text), f"Email address found in {path.name}"
+        assert local_prefix not in text, f"Hardcoded local user path found in {path.name}"
         for pat in extra_secret_re:
             assert not pat.search(text), f"Secret pattern {pat.pattern} found in {path.name}"

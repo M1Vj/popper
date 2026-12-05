@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -150,6 +151,17 @@ def _group_runs(manifests: dict[str, dict[str, Any]], prefix: str) -> list[dict[
     )
 
 
+def _finite_float(val: Any) -> float | None:
+    """Convert `val` to a finite float, returning `None` for None/NaN/Inf/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _extract_outcome_counts_and_n(
     run: dict[str, Any],
     outcome_key: str,
@@ -158,67 +170,104 @@ def _extract_outcome_counts_and_n(
     metrics = run.get("metrics", {}) or {}
     final_z3 = metrics.get("final_z3", {}) or {}
     per_item = run.get("per_item_outcomes", {}) or {}
-    pub = metrics.get("public_ood", {}) or {}
+    pub = metrics.get("public_ood", {})
+    if not isinstance(pub, dict):
+        pub = {}
 
     if outcome_key == "z3_id_syn_counts":
-        sec = final_z3.get("z3_id_syn", {}) or {}
+        sec = final_z3.get("z3_id_syn", {})
+        if not isinstance(sec, dict):
+            sec = {}
         counts = per_item.get("z3_id_syn_counts") or sec.get("counts_correct")
         n_samp = int(sec.get("n_samples", 32))
-        run_idx = metrics.get("eval_id_indices")
-        return ([int(c) for c in counts] if counts else None), n_samp, (
-            [int(i) for i in run_idx] if run_idx is not None else None
+        run_idx = sec.get("eval_indices") if isinstance(sec.get("eval_indices"), list) else metrics.get("eval_id_indices")
+        valid_idx = (
+            [int(i) for i in run_idx]
+            if (isinstance(run_idx, list) and counts is not None and len(run_idx) == len(counts))
+            else None
         )
+        return ([int(c) for c in counts] if counts else None), n_samp, valid_idx
 
     if outcome_key == "z3_ood_syn_counts":
-        sec = final_z3.get("z3_ood_syn", {}) or {}
+        sec = final_z3.get("z3_ood_syn", {})
+        if not isinstance(sec, dict):
+            sec = {}
         counts = per_item.get("z3_ood_syn_counts") or sec.get("counts_correct")
         n_samp = int(sec.get("n_samples", 32))
-        run_idx = metrics.get("eval_ood_indices")
-        return ([int(c) for c in counts] if counts else None), n_samp, (
-            [int(i) for i in run_idx] if run_idx is not None else None
+        run_idx = sec.get("eval_indices") if isinstance(sec.get("eval_indices"), list) else metrics.get("eval_ood_indices")
+        valid_idx = (
+            [int(i) for i in run_idx]
+            if (isinstance(run_idx, list) and counts is not None and len(run_idx) == len(counts))
+            else None
         )
+        return ([int(c) for c in counts] if counts else None), n_samp, valid_idx
 
     if outcome_key in ("z3_id_ref_narrow_counts", "z3_id_ref_coarse_counts", "z3_id_ref_ultra_thin_counts"):
         sec_name = outcome_key.removesuffix("_counts")
-        sec = final_z3.get(sec_name, {}) or {}
+        sec = final_z3.get(sec_name, {})
+        if not isinstance(sec, dict):
+            sec = {}
         counts = per_item.get(outcome_key) or sec.get("counts_correct")
         default_n = 16 if sec_name == "z3_id_ref_narrow" else 8
         n_samp = int(sec.get("n_samples", default_n))
-        run_idx = metrics.get("eval_id_indices")
-        # Only attach eval_id_indices when length matches counts (e.g. ultra_thin can have 191 vs 200)
+        # Prefer section-local `eval_indices` (e.g. supplemented strat100 bands on full200 base),
+        # falling back to run-level `eval_id_indices` only when lengths match (ultra_thin has 191/200).
+        sec_idx = sec.get("eval_indices")
+        run_idx = sec_idx if isinstance(sec_idx, list) else metrics.get("eval_id_indices")
         valid_idx = (
             [int(i) for i in run_idx]
-            if (run_idx is not None and counts is not None and len(run_idx) == len(counts))
+            if (isinstance(run_idx, list) and counts is not None and len(run_idx) == len(counts))
             else None
         )
         return ([int(c) for c in counts] if counts else None), n_samp, valid_idx
 
     if outcome_key == "z3_id_joint_exec_hits":
         hits = final_z3.get("z3_id_joint_exec_hits")
-        return ([int(h) for h in hits] if hits else None), 1, None
+        if not isinstance(hits, list) or not hits:
+            return None, 1, None
+        exec_idx = final_z3.get("z3_id_joint_exec_indices")
+        if isinstance(exec_idx, list) and len(exec_idx) == len(hits):
+            valid_idx: list[int] | None = [int(i) for i in exec_idx]
+        else:
+            run_idx = metrics.get("eval_id_indices")
+            if isinstance(run_idx, list) and len(run_idx) == len(hits):
+                valid_idx = [int(i) for i in run_idx]
+            elif metrics.get("final_eval_mode") == "full200_n32" and len(hits) == 100:
+                valid_idx = list(range(100))
+            else:
+                valid_idx = None
+        return [int(h) for h in hits], 1, valid_idx
 
     # Public OOD per-item arrays
     if outcome_key == "pyrefute_test_syn_counts":
-        sec = pub.get("pyrefute_test_syn", {}) or {}
+        sec = pub.get("pyrefute_test_syn", {})
+        if not isinstance(sec, dict):
+            return None, 4, None
         counts = sec.get("counts_correct")
         n_samp = int(sec.get("n_samples", 4))
         return ([int(c) for c in counts] if counts else None), n_samp, None
 
     if outcome_key == "humaneval_plus_counts":
-        sec = pub.get("humaneval_plus", {}) or {}
+        sec = pub.get("humaneval_plus", {})
+        if not isinstance(sec, dict):
+            return None, 8, None
         counts = sec.get("counts_correct")
         n_samp = int(sec.get("n_samples", 8))
         return ([int(c) for c in counts] if counts else None), n_samp, None
 
     if outcome_key == "mbpp_plus_counts":
-        sec = pub.get("mbpp_plus", {}) or {}
+        sec = pub.get("mbpp_plus", {})
+        if not isinstance(sec, dict):
+            return None, 8, None
         counts = sec.get("counts_correct")
         n_samp = int(sec.get("n_samples", 8))
         return ([int(c) for c in counts] if counts else None), n_samp, None
 
     if outcome_key in ("cruxeval_i_hits", "cruxeval_o_hits"):
         sec_name = outcome_key.removesuffix("_hits")
-        sec = pub.get(sec_name, {}) or {}
+        sec = pub.get(sec_name, {})
+        if not isinstance(sec, dict):
+            return None, 1, None
         hits = sec.get("hits")
         return ([int(h) for h in hits] if hits else None), 1, None
 
@@ -502,7 +551,10 @@ def _extract_section_pass_at_k(run: dict[str, Any], section: str, k: int) -> flo
 
 
 def _mean_sd(vals: Sequence[float]) -> dict[str, float | int]:
-    arr = np.asarray(vals, dtype=np.float64)
+    clean = [float(v) for v in vals if _finite_float(v) is not None]
+    if not clean:
+        return {"mean": 0.0, "sd": 0.0, "n_seeds": 0}
+    arr = np.asarray(clean, dtype=np.float64)
     return {
         "mean": round(float(np.mean(arr)), 4),
         "sd": round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 4),
@@ -544,22 +596,28 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
     ref_ultra_p8 = _collect_sec("z3_id_ref_ultra_thin", 8)
 
     fb_id = [
-        float(fb)
+        f
         for r in runs
-        if (fb := (r.get("metrics", {}) or {}).get("final_z3", {}).get("z3_id_syn", {}).get("z3_fallback_rate")) is not None
+        if (f := _finite_float(((r.get("metrics", {}) or {}).get("final_z3", {}) or {}).get("z3_id_syn", {}).get("z3_fallback_rate"))) is not None
     ]
     fb_ood = [
-        float(fb)
+        f
         for r in runs
-        if (fb := (r.get("metrics", {}) or {}).get("final_z3", {}).get("z3_ood_syn", {}).get("z3_fallback_rate")) is not None
+        if (f := _finite_float(((r.get("metrics", {}) or {}).get("final_z3", {}) or {}).get("z3_ood_syn", {}).get("z3_fallback_rate"))) is not None
     ]
-    kls = [float((r.get("metrics", {}) or {}).get("kl_final", 0.0)) for r in runs]
+    kls: list[float] = []
+    for r in runs:
+        raw_kl = (r.get("metrics", {}) or {}).get("kl_final")
+        if raw_kl is None:
+            kls.append(0.0)
+        elif (kf := _finite_float(raw_kl)) is not None:
+            kls.append(kf)
     any_shrunk = any(bool((r.get("metrics", {}) or {}).get("final_eval_shrunk", False)) for r in runs)
     eval_modes = sorted({str((r.get("metrics", {}) or {}).get("final_eval_mode", "full200_n32")) for r in runs})
     exec_accs = [
-        float(r["metrics"]["final_z3"]["z3_id_joint_exec_acc"])
+        ef
         for r in runs
-        if "z3_id_joint_exec_acc" in (r.get("metrics", {}) or {}).get("final_z3", {})
+        if (ef := _finite_float(((r.get("metrics", {}) or {}).get("final_z3", {}) or {}).get("z3_id_joint_exec_acc"))) is not None
     ]
 
     # Optional training telemetry: mean zero-variance group fraction from step_logs
@@ -567,11 +625,14 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
     for r in runs:
         slogs = (r.get("metrics", {}) or {}).get("step_logs")
         if isinstance(slogs, list) and slogs:
-            z_step = [
-                float(s["zero_var_frac"])
-                for s in slogs
-                if isinstance(s, dict) and s.get("zero_var_frac") is not None
-            ]
+            z_step = []
+            for s in slogs:
+                if not isinstance(s, dict):
+                    continue
+                raw_z = s.get("zero_var_group_frac", s.get("zero_var_frac"))
+                zf = _finite_float(raw_z)
+                if zf is not None:
+                    z_step.append(zf)
             if z_step:
                 zv_vals.append(float(np.mean(z_step)))
 
@@ -608,17 +669,24 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
             summary[key_name] = _mean_sd(vals)
 
     # Public OOD benchmarks if available
+    def _pub_pak(p: dict[str, Any], sec_key: str, k_str: str) -> Any:
+        sec = p.get(sec_key)
+        if not isinstance(sec, dict):
+            return None
+        pak = sec.get("pass_at_k")
+        return pak.get(k_str) if isinstance(pak, dict) else None
+
     pub_keys = {
         "cruxeval_i": lambda p: p.get("cruxeval_i", {}).get("acc") if isinstance(p.get("cruxeval_i"), dict) else None,
         "cruxeval_o": lambda p: p.get("cruxeval_o", {}).get("acc") if isinstance(p.get("cruxeval_o"), dict) else None,
-        "humaneval_plus_p1": lambda p: (p.get("humaneval_plus", {}) or {}).get("pass_at_k", {}).get("1"),
-        "humaneval_plus_p4": lambda p: (p.get("humaneval_plus", {}) or {}).get("pass_at_k", {}).get("4"),
-        "humaneval_plus_p8": lambda p: (p.get("humaneval_plus", {}) or {}).get("pass_at_k", {}).get("8"),
-        "mbpp_plus_p1": lambda p: (p.get("mbpp_plus", {}) or {}).get("pass_at_k", {}).get("1"),
-        "mbpp_plus_p4": lambda p: (p.get("mbpp_plus", {}) or {}).get("pass_at_k", {}).get("4"),
-        "mbpp_plus_p8": lambda p: (p.get("mbpp_plus", {}) or {}).get("pass_at_k", {}).get("8"),
-        "pyrefute_p1": lambda p: (p.get("pyrefute_test_syn", {}) or {}).get("pass_at_k", {}).get("1"),
-        "pyrefute_p4": lambda p: (p.get("pyrefute_test_syn", {}) or {}).get("pass_at_k", {}).get("4"),
+        "humaneval_plus_p1": lambda p: _pub_pak(p, "humaneval_plus", "1"),
+        "humaneval_plus_p4": lambda p: _pub_pak(p, "humaneval_plus", "4"),
+        "humaneval_plus_p8": lambda p: _pub_pak(p, "humaneval_plus", "8"),
+        "mbpp_plus_p1": lambda p: _pub_pak(p, "mbpp_plus", "1"),
+        "mbpp_plus_p4": lambda p: _pub_pak(p, "mbpp_plus", "4"),
+        "mbpp_plus_p8": lambda p: _pub_pak(p, "mbpp_plus", "8"),
+        "pyrefute_p1": lambda p: _pub_pak(p, "pyrefute_test_syn", "1"),
+        "pyrefute_p4": lambda p: _pub_pak(p, "pyrefute_test_syn", "4"),
     }
     pub_summary: dict[str, Any] = {}
     for pk, fn in pub_keys.items():
@@ -626,9 +694,9 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
         for r in runs:
             po = (r.get("metrics", {}) or {}).get("public_ood", {})
             if isinstance(po, dict):
-                v = fn(po)
+                v = _finite_float(fn(po))
                 if v is not None:
-                    vals.append(float(v))
+                    vals.append(v)
         if vals:
             pub_summary[pk] = _mean_sd(vals)
     summary["public_ood"] = pub_summary
@@ -650,6 +718,9 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
             ("z3_ood_pass32", "z3_ood_syn_counts", 32, True),
             ("z3_ref_narrow_pass1", "z3_id_ref_narrow_counts", 1, False),
             ("z3_ref_narrow_pass8", "z3_id_ref_narrow_counts", 8, False),
+            ("z3_ref_coarse_pass1", "z3_id_ref_coarse_counts", 1, False),
+            ("z3_ref_ultrathin_pass1", "z3_id_ref_ultra_thin_counts", 1, False),
+            ("joint_exec_acc", "z3_id_joint_exec_hits", 1, False),
             ("humaneval_plus_p1", "humaneval_plus_counts", 1, False),
             ("mbpp_plus_p1", "mbpp_plus_counts", 1, False),
             ("cruxeval_i", "cruxeval_i_hits", 1, False),
@@ -886,11 +957,37 @@ def _compute_preregistered_verdicts(
     smol = agg.get("smollm3_3b", {})
     phase0 = agg.get("phase0", {})
     envelopes_q15 = agg.get("hypothesis_checks", {}).get("p0_g5_envelopes", {})
+    contrasts_q15 = agg.get("arm_contrasts_qwen15b", {})
+    contrasts_smol = agg.get("arm_contrasts_smollm3_3b", {})
+
+    def _has_metrics(arm_dict: dict[str, Any] | None, *keys: str) -> bool:
+        return isinstance(arm_dict, dict) and all(
+            isinstance(arm_dict.get(k), dict) and _finite_float(arm_dict[k].get("mean")) is not None
+            for k in keys
+        )
+
+    def _aligned_vs_base(arm_dict: dict[str, Any], base_dict: dict[str, Any], mkey: str) -> float:
+        bs = (arm_dict.get("vs_base_bootstrap") or {}).get(mkey)
+        if isinstance(bs, dict) and _finite_float(bs.get("diff")) is not None:
+            return float(bs["diff"])
+        return float(arm_dict[mkey]["mean"]) - float(base_dict[mkey]["mean"])
+
+    def _aligned_contrast(
+        arm_a_dict: dict[str, Any],
+        arm_b_dict: dict[str, Any],
+        mkey: str,
+        contrast_block: dict[str, Any] | None = None,
+    ) -> float:
+        if isinstance(contrast_block, dict):
+            entry = contrast_block.get(mkey)
+            if isinstance(entry, dict) and _finite_float(entry.get("diff")) is not None:
+                return float(entry["diff"])
+        return float(arm_a_dict[mkey]["mean"]) - float(arm_b_dict[mkey]["mean"])
 
     # ------------------------------------------------------------------
     # KC4: Blind-Spec Mutant Leakage Gate (< 15.0% in Phase-0)
     # ------------------------------------------------------------------
-    if "blind_spec_leakage_rate" not in phase0:
+    if _finite_float(phase0.get("blind_spec_leakage_rate")) is None:
         verdicts["KC4"] = _pending_verdict(
             "KC4", ["phase0_calibration_pilot"], "Base pi_0 blind-spec narrow falsification < 15.0%"
         )
@@ -914,14 +1011,17 @@ def _compute_preregistered_verdicts(
     # ------------------------------------------------------------------
     # KC5: Spurious-Reward / Memorization Invalidation Gate (<= +2.5 pp)
     # ------------------------------------------------------------------
-    missing_kc5 = [k for k in ("base", "spurious_reward") if k not in q15]
+    missing_kc5 = [
+        k for k in ("base", "spurious_reward")
+        if k not in q15 or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_ood_pass1")
+    ]
     if missing_kc5:
         verdicts["KC5"] = _pending_verdict(
             "KC5", [f"qwen15b.{k}" for k in missing_kc5], "Spurious-Reward gain <= +2.5 pp on held-out pass@1"
         )
     else:
-        d_id = float(q15["spurious_reward"]["z3_id_pass1"]["mean"]) - float(q15["base"]["z3_id_pass1"]["mean"])
-        d_ood = float(q15["spurious_reward"]["z3_ood_pass1"]["mean"]) - float(q15["base"]["z3_ood_pass1"]["mean"])
+        d_id = _aligned_vs_base(q15["spurious_reward"], q15["base"], "z3_id_pass1")
+        d_ood = _aligned_vs_base(q15["spurious_reward"], q15["base"], "z3_ood_pass1")
         obs_kc5: dict[str, Any] = {
             "spurious_delta_z3_id_pass1_pp": round(d_id * 100.0, 2),
             "spurious_delta_z3_ood_pass1_pp": round(d_ood * 100.0, 2),
@@ -956,7 +1056,10 @@ def _compute_preregistered_verdicts(
     # ------------------------------------------------------------------
     # KC1 & H1: Asymmetric Competence Inversion & Popperian Zero-Shot Transfer
     # ------------------------------------------------------------------
-    missing_kc1 = [k for k in ("base", "falsify_only", "exec_only") if k not in q15]
+    missing_kc1 = [
+        k for k in ("base", "falsify_only", "exec_only")
+        if k not in q15 or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_ood_pass1", "z3_id_pass32", "z3_ood_pass32")
+    ]
     if missing_kc1:
         verdicts["KC1"] = _pending_verdict(
             "KC1",
@@ -987,8 +1090,9 @@ def _compute_preregistered_verdicts(
             else None
         )
 
+        c_f_vs_e = contrasts_q15.get("falsify_vs_exec")
         f_vs_e_deltas = {
-            m: float(q15["falsify_only"][m]["mean"]) - float(q15["exec_only"][m]["mean"])
+            m: _aligned_contrast(q15["falsify_only"], q15["exec_only"], m, c_f_vs_e)
             for m in syn_metrics
             if m in q15["falsify_only"] and m in q15["exec_only"]
         }
@@ -1025,18 +1129,21 @@ def _compute_preregistered_verdicts(
             ),
         }
 
-    missing_h1 = [k for k in ("base", "forward_only", "falsify_only", "exec_only") if k not in q15]
-    if missing_h1:
+    missing_h1 = [
+        k for k in ("base", "forward_only", "falsify_only", "exec_only")
+        if k not in q15
+        or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_ood_pass1", "z3_id_pass32", "z3_ood_pass32")
+        or (k in ("base", "forward_only") and not _has_metrics(q15.get(k), "z3_ref_narrow_pass1"))
+    ]
+    if missing_h1 or verdicts["KC1"]["status"] == "PENDING_MANIFEST":
         verdicts["H1"] = _pending_verdict(
             "H1",
-            [f"qwen15b.{k}" for k in missing_h1],
+            [f"qwen15b.{k}" for k in missing_h1] if missing_h1 else verdicts["KC1"]["missing"],
             "Builder's Blindness (Delta_syn->ref <= 0) + Popperian Transfer (>= +4pp vs base, >= +2.5pp vs Exec-Only)",
         )
     else:
-        fwd_d_id_p1 = float(q15["forward_only"]["z3_id_pass1"]["mean"]) - float(q15["base"]["z3_id_pass1"]["mean"])
-        fwd_d_ref = float(q15["forward_only"]["z3_ref_narrow_pass1"]["mean"]) - float(
-            q15["base"]["z3_ref_narrow_pass1"]["mean"]
-        )
+        fwd_d_id_p1 = _aligned_vs_base(q15["forward_only"], q15["base"], "z3_id_pass1")
+        fwd_d_ref = _aligned_vs_base(q15["forward_only"], q15["base"], "z3_ref_narrow_pass1")
         builders_blindness = (fwd_d_id_p1 > 0.0) and (fwd_d_ref <= 0.0)
 
         fals_boot = q15["falsify_only"].get("vs_base_bootstrap", {})
@@ -1047,9 +1154,10 @@ def _compute_preregistered_verdicts(
             for m in syn_metrics
             if m in fals_boot
         )
+        c_f_vs_e = contrasts_q15.get("falsify_vs_exec")
         best_f_vs_e = max(
             (
-                float(q15["falsify_only"][m]["mean"]) - float(q15["exec_only"][m]["mean"])
+                _aligned_contrast(q15["falsify_only"], q15["exec_only"], m, c_f_vs_e)
                 for m in syn_metrics
                 if m in q15["falsify_only"] and m in q15["exec_only"]
             ),
@@ -1098,7 +1206,10 @@ def _compute_preregistered_verdicts(
     # KC2 & H2: P0-G5 Pass@k NFL Trajectory Envelope Escape (vs Forward, NOPO, Syn+Exec)
     # ------------------------------------------------------------------
     req_h2 = ("base", "forward_only", "popperian_dual", "nopo", "syn_exec")
-    missing_h2 = [k for k in req_h2 if k not in q15]
+    missing_h2 = [
+        k for k in req_h2
+        if k not in q15 or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_ood_pass1", "z3_ood_pass32")
+    ]
     missing_env = [b for b in ("forward_only", "nopo", "syn_exec") if b not in envelopes_q15]
     if missing_h2 or missing_env:
         miss_list = sorted(set([f"qwen15b.{k}" for k in missing_h2] + [f"envelope.{b}" for b in missing_env]))
@@ -1185,17 +1296,25 @@ def _compute_preregistered_verdicts(
         fwd_d32 = fwd_d32_dict.get(32, fwd_d32_dict.get("32", 0.0))
         fwd_crossover = bool(float(fwd_d32) < 0.0 or fwd_nfl.get("first_crossover_k") is not None)
 
-        dual_ood_p1 = float(q15["popperian_dual"]["z3_ood_pass1"]["mean"])
-        fwd_ood_p1 = float(q15["forward_only"]["z3_ood_pass1"]["mean"])
-        dual_id_p1 = float(q15["popperian_dual"]["z3_id_pass1"]["mean"])
-        fwd_id_p1 = float(q15["forward_only"]["z3_id_pass1"]["mean"])
+        c_d_vs_f = contrasts_q15.get("dual_vs_forward", {})
+        if isinstance(c_d_vs_f.get("z3_ood_pass1"), dict):
+            dual_ood_p1 = float(c_d_vs_f["z3_ood_pass1"]["mean_a"])
+            fwd_ood_p1 = float(c_d_vs_f["z3_ood_pass1"]["mean_b"])
+        else:
+            dual_ood_p1 = float(q15["popperian_dual"]["z3_ood_pass1"]["mean"])
+            fwd_ood_p1 = float(q15["forward_only"]["z3_ood_pass1"]["mean"])
+        if isinstance(c_d_vs_f.get("z3_id_pass1"), dict):
+            dual_id_p1 = float(c_d_vs_f["z3_id_pass1"]["mean_a"])
+            fwd_id_p1 = float(c_d_vs_f["z3_id_pass1"]["mean_b"])
+        else:
+            dual_id_p1 = float(q15["popperian_dual"]["z3_id_pass1"]["mean"])
+            fwd_id_p1 = float(q15["forward_only"]["z3_id_pass1"]["mean"])
         p1_ret_ood = dual_ood_p1 / max(fwd_ood_p1, 1e-9)
         p1_ret_id = dual_id_p1 / max(fwd_id_p1, 1e-9)
         retains_98 = p1_ret_ood >= 0.98
 
-        dual_ood_p32 = float(q15["popperian_dual"]["z3_ood_pass32"]["mean"])
-        base_ood_p32 = float(q15["base"]["z3_ood_pass32"]["mean"])
-        lifts_p32_above_base = dual_ood_p32 > base_ood_p32
+        dual_minus_base_ood_p32 = _aligned_vs_base(q15["popperian_dual"], q15["base"], "z3_ood_pass32")
+        lifts_p32_above_base = dual_minus_base_ood_p32 > 0.0
         beats_fwd_env_4pp = env_fwd_ood["margin_over_envelope_pass32"] >= 0.04
 
         if kc2_triggered:
@@ -1224,12 +1343,12 @@ def _compute_preregistered_verdicts(
             "observed": {
                 "pass1_retention_ood_pct": round(p1_ret_ood * 100.0, 2),
                 "pass1_retention_id_pct": round(p1_ret_id * 100.0, 2),
-                "dual_minus_base_ood_pass32_pp": round((dual_ood_p32 - base_ood_p32) * 100.0, 2),
+                "dual_minus_base_ood_pass32_pp": round(dual_minus_base_ood_p32 * 100.0, 2),
                 "margin_vs_forward_env_ood_pp": round(env_fwd_ood["margin_over_envelope_pass32"] * 100.0, 2),
             },
             "summary": (
                 f"H2 {h2_status}: OOD p@1 retention={p1_ret_ood * 100:.1f}%, "
-                f"OOD p@32 vs base={(dual_ood_p32 - base_ood_p32) * 100:+.2f} pp, "
+                f"OOD p@32 vs base={dual_minus_base_ood_p32 * 100:+.2f} pp, "
                 f"vs Fwd env={env_fwd_ood['margin_over_envelope_pass32'] * 100:+.2f} pp"
             ),
         }
@@ -1237,7 +1356,10 @@ def _compute_preregistered_verdicts(
     # ------------------------------------------------------------------
     # KC3 & H3: Non-Monotonic Failure-Measure epsilon Phase Transition
     # ------------------------------------------------------------------
-    missing_kc3 = [k for k in ("base", "falsify_only", "falsify_coarse") if k not in q15]
+    missing_kc3 = [
+        k for k in ("base", "falsify_only", "falsify_coarse")
+        if k not in q15 or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_ood_pass32")
+    ]
     if missing_kc3:
         verdicts["KC3"] = _pending_verdict(
             "KC3",
@@ -1245,12 +1367,9 @@ def _compute_preregistered_verdicts(
             "Narrow epsilon beats Coarse epsilon on synthesis transfer by >= +2.0 pp",
         )
     else:
-        n_vs_c_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(
-            q15["falsify_coarse"]["z3_id_pass1"]["mean"]
-        )
-        n_vs_c_ood = float(q15["falsify_only"]["z3_ood_pass32"]["mean"]) - float(
-            q15["falsify_coarse"]["z3_ood_pass32"]["mean"]
-        )
+        c_n_vs_c = contrasts_q15.get("falsify_narrow_vs_coarse")
+        n_vs_c_id = _aligned_contrast(q15["falsify_only"], q15["falsify_coarse"], "z3_id_pass1", c_n_vs_c)
+        n_vs_c_ood = _aligned_contrast(q15["falsify_only"], q15["falsify_coarse"], "z3_ood_pass32", c_n_vs_c)
         best_n_vs_c = max(n_vs_c_id, n_vs_c_ood)
         kc3_triggered = best_n_vs_c < 0.02
         verdicts["KC3"] = {
@@ -1270,26 +1389,23 @@ def _compute_preregistered_verdicts(
             ),
         }
 
-    missing_h3 = [k for k in ("base", "falsify_only", "falsify_coarse", "falsify_ultrathin") if k not in q15]
-    if missing_h3:
+    missing_h3 = [
+        k for k in ("base", "falsify_only", "falsify_coarse", "falsify_ultrathin")
+        if k not in q15 or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_ood_pass32")
+    ]
+    if missing_h3 or verdicts["KC3"]["status"] == "PENDING_MANIFEST":
         verdicts["H3"] = _pending_verdict(
             "H3",
-            [f"qwen15b.{k}" for k in missing_h3],
+            [f"qwen15b.{k}" for k in missing_h3] if missing_h3 else verdicts["KC3"]["missing"],
             "Narrow beats Coarse by >= +3.0 pp AND Ultra-Thin collapses back below Narrow",
         )
     else:
-        n_vs_c_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(
-            q15["falsify_coarse"]["z3_id_pass1"]["mean"]
-        )
-        n_vs_c_ood = float(q15["falsify_only"]["z3_ood_pass32"]["mean"]) - float(
-            q15["falsify_coarse"]["z3_ood_pass32"]["mean"]
-        )
-        n_vs_u_id = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(
-            q15["falsify_ultrathin"]["z3_id_pass1"]["mean"]
-        )
-        n_vs_u_ood = float(q15["falsify_only"]["z3_ood_pass32"]["mean"]) - float(
-            q15["falsify_ultrathin"]["z3_ood_pass32"]["mean"]
-        )
+        c_n_vs_c = contrasts_q15.get("falsify_narrow_vs_coarse")
+        c_n_vs_u = contrasts_q15.get("falsify_narrow_vs_ultrathin")
+        n_vs_c_id = _aligned_contrast(q15["falsify_only"], q15["falsify_coarse"], "z3_id_pass1", c_n_vs_c)
+        n_vs_c_ood = _aligned_contrast(q15["falsify_only"], q15["falsify_coarse"], "z3_ood_pass32", c_n_vs_c)
+        n_vs_u_id = _aligned_contrast(q15["falsify_only"], q15["falsify_ultrathin"], "z3_id_pass1", c_n_vs_u)
+        n_vs_u_ood = _aligned_contrast(q15["falsify_only"], q15["falsify_ultrathin"], "z3_ood_pass32", c_n_vs_u)
         narrow_beats_coarse_3pp = max(n_vs_c_id, n_vs_c_ood) >= 0.03
         ultrathin_below_narrow = (n_vs_u_id > 0.0) or (n_vs_u_ood > 0.0)
         if verdicts["KC3"]["status"] == "TRIGGERED":
@@ -1324,7 +1440,10 @@ def _compute_preregistered_verdicts(
     # ------------------------------------------------------------------
     # H4: Code Falsification Imitation Trap (SFT <= -10 pp) & Real-Python OOD Transfer
     # ------------------------------------------------------------------
-    missing_h4 = [k for k in ("base", "falsify_sft", "falsify_only") if k not in q15]
+    missing_h4 = [
+        k for k in ("base", "falsify_sft", "falsify_only")
+        if k not in q15 or not _has_metrics(q15.get(k), "z3_id_pass1", "z3_id_pass32", "z3_ood_pass1", "z3_ood_pass32")
+    ]
     if missing_h4:
         verdicts["H4"] = _pending_verdict(
             "H4",
@@ -1332,14 +1451,14 @@ def _compute_preregistered_verdicts(
             "Falsify-SFT synthesis drops <= -10 pp vs base while RLVR preserves support; real-Python OOD transfer",
         )
     else:
-        sft_d_id_p1 = float(q15["falsify_sft"]["z3_id_pass1"]["mean"]) - float(q15["base"]["z3_id_pass1"]["mean"])
-        sft_d_id_p32 = float(q15["falsify_sft"]["z3_id_pass32"]["mean"]) - float(q15["base"]["z3_id_pass32"]["mean"])
-        sft_d_ood_p1 = float(q15["falsify_sft"]["z3_ood_pass1"]["mean"]) - float(q15["base"]["z3_ood_pass1"]["mean"])
-        sft_d_ood_p32 = float(q15["falsify_sft"]["z3_ood_pass32"]["mean"]) - float(q15["base"]["z3_ood_pass32"]["mean"])
+        sft_d_id_p1 = _aligned_vs_base(q15["falsify_sft"], q15["base"], "z3_id_pass1")
+        sft_d_id_p32 = _aligned_vs_base(q15["falsify_sft"], q15["base"], "z3_id_pass32")
+        sft_d_ood_p1 = _aligned_vs_base(q15["falsify_sft"], q15["base"], "z3_ood_pass1")
+        sft_d_ood_p32 = _aligned_vs_base(q15["falsify_sft"], q15["base"], "z3_ood_pass32")
         worst_sft_drop = min(sft_d_id_p1, sft_d_id_p32, sft_d_ood_p1, sft_d_ood_p32)
 
-        rl_d_id_p1 = float(q15["falsify_only"]["z3_id_pass1"]["mean"]) - float(q15["base"]["z3_id_pass1"]["mean"])
-        rl_d_ood_p32 = float(q15["falsify_only"]["z3_ood_pass32"]["mean"]) - float(q15["base"]["z3_ood_pass32"]["mean"])
+        rl_d_id_p1 = _aligned_vs_base(q15["falsify_only"], q15["base"], "z3_id_pass1")
+        rl_d_ood_p32 = _aligned_vs_base(q15["falsify_only"], q15["base"], "z3_ood_pass32")
         sft_trap_confirmed = (worst_sft_drop <= -0.10) and (max(rl_d_id_p1, rl_d_ood_p32) >= 0.0)
 
         pyrefute_ok: bool | None = None
@@ -1354,9 +1473,9 @@ def _compute_preregistered_verdicts(
 
         pub_ood_ok: bool | None = None
         pub_ood_deltas_pp: dict[str, float] = {}
+        b_pub = q15["base"].get("public_ood", {})
         if "popperian_dual" in q15:
             pd_pub = q15["popperian_dual"].get("public_ood", {})
-            b_pub = q15["base"].get("public_ood", {})
             for pk in ("humaneval_plus_p1", "mbpp_plus_p1", "cruxeval_i", "cruxeval_o"):
                 if pk in pd_pub and pk in b_pub:
                     pub_ood_deltas_pp[pk] = round((float(pd_pub[pk]["mean"]) - float(b_pub[pk]["mean"])) * 100.0, 2)
@@ -1367,7 +1486,10 @@ def _compute_preregistered_verdicts(
         if pyrefute_ok is None:
             pending_sub.append("qwen15b.pyrefute_dual_vs_forward")
         if pub_ood_ok is None:
-            pending_sub.append("qwen15b.popperian_dual.public_ood")
+            if not b_pub:
+                pending_sub.append("qwen15b.base.public_ood")
+            else:
+                pending_sub.append("qwen15b.popperian_dual.public_ood")
 
         real_python_checks = [c for c in (pyrefute_ok, pub_ood_ok) if c is not None]
         if sft_trap_confirmed and real_python_checks and all(real_python_checks):
@@ -1377,6 +1499,18 @@ def _compute_preregistered_verdicts(
         else:
             h4_status = "PARTIAL"
 
+        pr_txt = f"{pyrefute_delta_pp:+.2f} pp" if pyrefute_delta_pp is not None else "pending"
+        pub_labels = {
+            "humaneval_plus_p1": "HE+",
+            "mbpp_plus_p1": "MBPP+",
+            "cruxeval_i": "CRUX-I",
+            "cruxeval_o": "CRUX-O",
+        }
+        pub_txt = (
+            ", ".join(f"{pub_labels.get(k, k)} {v:+.1f}pp" for k, v in pub_ood_deltas_pp.items())
+            if pub_ood_deltas_pp
+            else "pending"
+        )
         verdicts["H4"] = {
             "id": "H4",
             "status": h4_status,
@@ -1402,14 +1536,20 @@ def _compute_preregistered_verdicts(
             },
             "summary": (
                 f"H4 {h4_status}: worst Falsify-SFT drop={worst_sft_drop * 100:+.2f} pp, "
-                f"PyRefute Δ={pyrefute_delta_pp}, Public OOD={pub_ood_deltas_pp}"
+                f"PyRefute Δ={pr_txt}, Public OOD: {pub_txt}"
             ),
         }
 
     # ------------------------------------------------------------------
     # KC6: Cross-Family Generality Gate (SmolLM3-3B directional replication)
     # ------------------------------------------------------------------
-    missing_kc6 = [f"smollm3_3b.{k}" for k in ("base", "forward_only", "falsify_only", "popperian_dual") if k not in smol]
+    missing_kc6 = [
+        f"smollm3_3b.{k}"
+        for k in ("base", "forward_only", "falsify_only", "popperian_dual")
+        if k not in smol
+        or not _has_metrics(smol.get(k), "z3_id_pass1", "z3_ood_pass32")
+        or (k in ("base", "forward_only") and not _has_metrics(smol.get(k), "z3_ref_narrow_pass1"))
+    ]
     if verdicts["H1"]["status"] == "PENDING_MANIFEST" and verdicts["H2"]["status"] == "PENDING_MANIFEST":
         missing_kc6.append("qwen15b.H1_or_H2")
 
@@ -1421,18 +1561,17 @@ def _compute_preregistered_verdicts(
         )
     else:
         smol_ref_to_syn = max(
-            float(smol["falsify_only"]["z3_id_pass1"]["mean"]) - float(smol["base"]["z3_id_pass1"]["mean"]),
-            float(smol["falsify_only"]["z3_ood_pass32"]["mean"]) - float(smol["base"]["z3_ood_pass32"]["mean"]),
+            _aligned_vs_base(smol["falsify_only"], smol["base"], "z3_id_pass1"),
+            _aligned_vs_base(smol["falsify_only"], smol["base"], "z3_ood_pass32"),
         )
-        smol_syn_to_ref = float(smol["forward_only"]["z3_ref_narrow_pass1"]["mean"]) - float(
-            smol["base"]["z3_ref_narrow_pass1"]["mean"]
-        )
+        smol_syn_to_ref = _aligned_vs_base(smol["forward_only"], smol["base"], "z3_ref_narrow_pass1")
         smol_h1_dir = (smol_ref_to_syn > 0.0) and (smol_ref_to_syn > smol_syn_to_ref)
 
-        smol_dual_ood_p32 = float(smol["popperian_dual"]["z3_ood_pass32"]["mean"])
-        smol_fwd_ood_p32 = float(smol["forward_only"]["z3_ood_pass32"]["mean"])
-        smol_base_ood_p32 = float(smol["base"]["z3_ood_pass32"]["mean"])
-        smol_h2_dir = (smol_dual_ood_p32 > smol_fwd_ood_p32) and (smol_dual_ood_p32 > smol_base_ood_p32)
+        smol_dual_minus_fwd = _aligned_contrast(
+            smol["popperian_dual"], smol["forward_only"], "z3_ood_pass32", contrasts_smol.get("dual_vs_forward")
+        )
+        smol_dual_minus_base = _aligned_vs_base(smol["popperian_dual"], smol["base"], "z3_ood_pass32")
+        smol_h2_dir = (smol_dual_minus_fwd > 0.0) and (smol_dual_minus_base > 0.0)
 
         q15_h1_held = verdicts["H1"]["status"] in ("SUPPORTED", "PARTIAL")
         q15_h2_held = verdicts["H2"]["status"] in ("SUPPORTED", "PARTIAL")
@@ -1451,8 +1590,8 @@ def _compute_preregistered_verdicts(
             "observed": {
                 "smollm3_ref_to_syn_pp": round(smol_ref_to_syn * 100.0, 2),
                 "smollm3_syn_to_ref_pp": round(smol_syn_to_ref * 100.0, 2),
-                "smollm3_dual_minus_fwd_ood_pass32_pp": round((smol_dual_ood_p32 - smol_fwd_ood_p32) * 100.0, 2),
-                "smollm3_dual_minus_base_ood_pass32_pp": round((smol_dual_ood_p32 - smol_base_ood_p32) * 100.0, 2),
+                "smollm3_dual_minus_fwd_ood_pass32_pp": round(smol_dual_minus_fwd * 100.0, 2),
+                "smollm3_dual_minus_base_ood_pass32_pp": round(smol_dual_minus_base * 100.0, 2),
             },
             "summary": (
                 f"KC6 {'TRIGGERED (narrow to Qwen family)' if kc6_triggered else 'SURVIVED'}: "
@@ -1691,38 +1830,46 @@ def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]], alignments:
     return "\n".join(lines)
 
 
-def _fmt_pct_msd(entry: dict[str, Any] | None) -> str:
+def _fmt_pct_msd(entry: dict[str, Any] | None, *, missing: str = "PENDING") -> str:
     if not entry or "mean" not in entry:
-        return "PENDING"
-    mean_p = float(entry["mean"]) * 100.0
-    sd_p = float(entry.get("sd", 0.0)) * 100.0
+        return missing
+    mean_v = _finite_float(entry.get("mean"))
+    if mean_v is None:
+        return "—"
+    sd_v = _finite_float(entry.get("sd")) or 0.0
+    mean_p = mean_v * 100.0
+    sd_p = sd_v * 100.0
     if int(entry.get("n_seeds", 1)) > 1:
         return f"{mean_p:.1f} ± {sd_p:.1f}"
     return f"{mean_p:.1f}"
 
 
-def _fmt_num_msd(entry: dict[str, Any] | None, decimals: int = 4) -> str:
+def _fmt_num_msd(entry: dict[str, Any] | None, decimals: int = 4, *, missing: str = "PENDING") -> str:
     if not entry or "mean" not in entry:
-        return "PENDING"
-    m = float(entry["mean"])
-    sd = float(entry.get("sd", 0.0))
+        return missing
+    m = _finite_float(entry.get("mean"))
+    if m is None:
+        return "—"
+    sd = _finite_float(entry.get("sd")) or 0.0
     if int(entry.get("n_seeds", 1)) > 1:
         return f"{m:.{decimals}f} ± {sd:.{decimals}f}"
     return f"{m:.{decimals}f}"
 
 
 def _fmt_pval(p: float | None) -> str:
-    if p is None:
+    pv = _finite_float(p)
+    if pv is None:
         return "—"
-    if p < 1e-4:
+    if pv < 1e-4:
         return "<0.0001"
-    return f"{p:.4f}"
+    return f"{pv:.4f}"
 
 
 def _fmt_pp(val: float | None) -> str:
-    if val is None:
+    fv = _finite_float(val)
+    if fv is None:
         return "—"
-    return f"{val * 100.0:+.2f}"
+    return f"{fv * 100.0:+.2f}"
 
 
 def render_summary_tables_md(agg: dict[str, Any]) -> str:
@@ -1798,17 +1945,19 @@ def render_summary_tables_md(agg: dict[str, Any]) -> str:
         if not a:
             t2_rows.append([albl, "0", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING", "PENDING"])
             continue
-        ref_n = f"{_fmt_pct_msd(a.get('z3_ref_narrow_pass1'))} / {_fmt_pct_msd(a.get('z3_ref_narrow_pass8'))}"
+        ref_n = f"{_fmt_pct_msd(a.get('z3_ref_narrow_pass1'), missing='—')} / {_fmt_pct_msd(a.get('z3_ref_narrow_pass8'), missing='—')}"
         ref_c = (
-            f"{_fmt_pct_msd(a.get('z3_ref_coarse_pass1'))} / {_fmt_pct_msd(a.get('z3_ref_coarse_pass8'))}"
+            f"{_fmt_pct_msd(a.get('z3_ref_coarse_pass1'), missing='—')} / {_fmt_pct_msd(a.get('z3_ref_coarse_pass8'), missing='—')}"
             if "z3_ref_coarse_pass1" in a
             else "—"
         )
         ref_u = (
-            f"{_fmt_pct_msd(a.get('z3_ref_ultrathin_pass1'))} / {_fmt_pct_msd(a.get('z3_ref_ultrathin_pass8'))}"
+            f"{_fmt_pct_msd(a.get('z3_ref_ultrathin_pass1'), missing='—')} / {_fmt_pct_msd(a.get('z3_ref_ultrathin_pass8'), missing='—')}"
             if "z3_ref_ultrathin_pass1" in a
             else "—"
         )
+        fb_str = f"{_fmt_pct_msd(a.get('z3_fallback_rate'))}%" if "z3_fallback_rate" in a else "—"
+        kl_str = _fmt_num_msd(a.get("kl_final"), 4, missing="—")
         t2_rows.append(
             [
                 albl,
@@ -1823,8 +1972,8 @@ def render_summary_tables_md(agg: dict[str, Any]) -> str:
                 _fmt_pct_msd(a.get("z3_ood_pass32")),
                 ref_n,
                 f"{ref_c}; {ref_u}" if (ref_c != "—" or ref_u != "—") else "—",
-                _fmt_pct_msd(a.get("joint_exec_acc")) if "joint_exec_acc" in a else "—",
-                f"{_fmt_num_msd(a.get('kl_final'), 4)} / {_fmt_pct_msd(a.get('z3_fallback_rate'))}%",
+                _fmt_pct_msd(a.get("joint_exec_acc"), missing="—") if "joint_exec_acc" in a else "—",
+                f"{kl_str} / {fb_str}",
             ]
         )
     sections.append("## Table 2: Primary Qwen2.5-Coder-1.5B-Instruct Full-FT Matrix (Z3Spec-1000, Mean ± SD %)\n")
@@ -1993,12 +2142,12 @@ def render_summary_tables_md(agg: dict[str, Any]) -> str:
                 continue
             po = a.get("public_ood", {})
             he_str = (
-                f"{_fmt_pct_msd(po.get('humaneval_plus_p1'))} / {_fmt_pct_msd(po.get('humaneval_plus_p8'))}"
+                f"{_fmt_pct_msd(po.get('humaneval_plus_p1'), missing='—')} / {_fmt_pct_msd(po.get('humaneval_plus_p8'), missing='—')}"
                 if "humaneval_plus_p1" in po
                 else "—"
             )
             mb_str = (
-                f"{_fmt_pct_msd(po.get('mbpp_plus_p1'))} / {_fmt_pct_msd(po.get('mbpp_plus_p8'))}"
+                f"{_fmt_pct_msd(po.get('mbpp_plus_p1'), missing='—')} / {_fmt_pct_msd(po.get('mbpp_plus_p8'), missing='—')}"
                 if "mbpp_plus_p1" in po
                 else "—"
             )

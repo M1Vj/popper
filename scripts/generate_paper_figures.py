@@ -268,6 +268,7 @@ def _annotate_bars(
     *,
     fmt: str = "{:+.1f}",
     fontsize: float = 7.6,
+    use_bbox: bool = False,
 ) -> tuple[float, float]:
     """Place crisp value annotations outside bar + errorbar tips and return `(min_y, max_y)`."""
     if not vals:
@@ -278,6 +279,11 @@ def _annotate_bars(
     min_y = min(lo_vals, default=0.0)
     span = max(max_y - min_y, 6.0)
     pad = 0.028 * span
+    bbox_kw = (
+        {"boxstyle": "round,pad=0.08", "facecolor": "white", "edgecolor": "none", "alpha": 0.80}
+        if use_bbox
+        else None
+    )
     for bar, v, e in zip(bars, vals, errs):
         cx = bar.get_x() + bar.get_width() / 2.0
         if v >= 0.0:
@@ -295,6 +301,8 @@ def _annotate_bars(
             fontsize=fontsize,
             color="#111111",
             fontweight="normal",
+            bbox=bbox_kw,
+            zorder=7,
         )
     return min_y, max_y
 
@@ -304,9 +312,10 @@ def _annotate_grouped_bars(
     groups: Sequence[tuple[Any, Sequence[float], Sequence[float]]],
     *,
     fmt: str = "{:+.1f}",
-    fontsize: float = 7.2,
+    fontsize: float = 7.3,
+    use_bbox: bool = True,
 ) -> tuple[float, float]:
-    """Annotate grouped bars with collision-aware vertical staggering for adjacent equal-height bars."""
+    """Annotate grouped bars with collision-aware vertical staggering for adjacent bars."""
     all_hi: list[float] = []
     all_lo: list[float] = []
     for _, vals, errs in groups:
@@ -316,8 +325,13 @@ def _annotate_grouped_bars(
     max_y = max(all_hi, default=1.0)
     min_y = min(all_lo, default=0.0)
     span = max(max_y - min_y, 6.0)
-    pad = 0.026 * span
-    stagger = 0.048 * span
+    pad = 0.028 * span
+    stagger = 0.056 * span
+    bbox_kw = (
+        {"boxstyle": "round,pad=0.07", "facecolor": "white", "edgecolor": "none", "alpha": 0.80}
+        if use_bbox
+        else None
+    )
 
     n_cats = len(groups[0][1]) if groups else 0
     for ci in range(n_cats):
@@ -351,6 +365,8 @@ def _annotate_grouped_bars(
                 fontsize=fontsize,
                 color="#111111",
                 fontweight="normal",
+                bbox=bbox_kw,
+                zorder=7,
             )
     return min_y, max_y
 
@@ -371,51 +387,113 @@ def _delta_and_ci_half(arm_data: dict[str, Any], base_data: dict[str, Any], metr
     return 0.0, 0.0
 
 
+def _spread_1d_positions(
+    ys: Sequence[float],
+    min_gap: float,
+    lo_bound: float,
+    hi_bound: float,
+) -> list[float]:
+    """Symmetrically spread sorted 1D label y-positions to satisfy `min_gap` inside `[lo_bound, hi_bound]`."""
+    n = len(ys)
+    if n == 0:
+        return []
+    pos = [float(y) for y in ys]
+    # Enforce pairwise spacing via symmetric relaxation so labels stay near their true centroid
+    for _ in range(40):
+        changed = False
+        for i in range(n - 1):
+            gap = pos[i + 1] - pos[i]
+            if gap < min_gap:
+                shift = 0.5 * (min_gap - gap)
+                pos[i] -= shift
+                pos[i + 1] += shift
+                changed = True
+        # Project gently back into [lo_bound, hi_bound]
+        if pos[0] < lo_bound:
+            pos[0] = lo_bound
+        for i in range(1, n):
+            if pos[i] < pos[i - 1] + min_gap:
+                pos[i] = pos[i - 1] + min_gap
+        if pos[-1] > hi_bound:
+            pos[-1] = hi_bound
+            for i in range(n - 2, -1, -1):
+                if pos[i] > pos[i + 1] - min_gap:
+                    pos[i] = pos[i + 1] - min_gap
+        if not changed:
+            break
+    return pos
+
+
 def _place_staggered_scatter_labels(
     ax: plt.Axes,
     items: list[tuple[float, float, str, str]],
     *,
     x_span: float,
     y_span: float,
-    fontsize: float = 7.8,
+    fontsize: float = 7.6,
+    side_mode: str = "auto",
+    x_right_col: float | None = None,
+    min_dy_frac: float = 0.088,
 ) -> None:
-    """Place scatter annotations without overlapping by enforcing minimum vertical spacing."""
+    """Place scatter/endpoint labels without overlapping using symmetric vertical repulsion."""
     if not items:
         return
-    ordered = sorted(items, key=lambda t: (t[1], t[0]))
-    min_dy = max(0.095 * y_span, 2.2)
-    placed_ys: list[float] = []
     x_lo, x_hi = ax.get_xlim()
+    y_lo, y_hi = ax.get_ylim()
     x_mid = 0.5 * (x_lo + x_hi)
+    min_dy = min_dy_frac * y_span
+    pad_lo = y_lo + 0.055 * y_span
+    pad_hi = y_hi - 0.055 * y_span
 
-    for x0, y0, txt, col in ordered:
-        yt = y0
-        for prev_y in placed_ys:
-            if abs(yt - prev_y) < min_dy:
-                yt = prev_y + min_dy
-        placed_ys.append(yt)
-        # Put label left if point is in right third or near x=0 with positive y clutter on right
-        if x0 > x_mid + 0.20 * x_span or (abs(x0) < 0.04 * x_span and y0 > 0.0 and x_lo < -0.15 * x_span):
-            xt = x0 - 0.055 * x_span
-            ha = "right"
+    left_grp: list[tuple[float, float, str, str]] = []
+    right_grp: list[tuple[float, float, str, str]] = []
+    for item in items:
+        x0, y0, _, _ = item
+        if side_mode == "right":
+            right_grp.append(item)
+        elif side_mode == "left":
+            left_grp.append(item)
         else:
-            xt = x0 + 0.055 * x_span
-            ha = "left"
-        ax.annotate(
-            txt,
-            xy=(x0, y0),
-            xytext=(xt, yt),
-            ha=ha,
-            va="center",
-            fontsize=fontsize,
-            fontweight="bold",
-            color=col,
-            arrowprops={"arrowstyle": "-", "color": col, "lw": 0.75, "alpha": 0.7}
-            if abs(yt - y0) > 0.02 * y_span
-            else None,
-            bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": "none", "alpha": 0.82},
-            zorder=8,
-        )
+            # In auto mode (e.g. NFL quadrant plot), put negative-x points on the left when room exists,
+            # and points far on the right on the left, keeping positive clusters cleanly on the right.
+            if x0 < 0.0 and (x0 - x_lo) > 0.22 * x_span:
+                left_grp.append(item)
+            elif x0 > x_mid + 0.24 * x_span:
+                left_grp.append(item)
+            else:
+                right_grp.append(item)
+
+    for side, grp in (("left", left_grp), ("right", right_grp)):
+        if not grp:
+            continue
+        ordered = sorted(grp, key=lambda t: (t[1], t[0]))
+        spread_ys = _spread_1d_positions([t[1] for t in ordered], min_dy, pad_lo, pad_hi)
+        for (x0, y0, txt, col), yt in zip(ordered, spread_ys):
+            if side == "left":
+                xt = x0 - 0.055 * x_span
+                ha = "right"
+            else:
+                if x_right_col is not None:
+                    xt = max(x_right_col, x0 + 0.035 * x_span)
+                else:
+                    xt = x0 + 0.060 * x_span
+                ha = "left"
+            needs_arrow = (abs(yt - y0) > 0.018 * y_span) or (abs(xt - x0) > 0.075 * x_span)
+            ax.annotate(
+                txt,
+                xy=(x0, y0),
+                xytext=(xt, yt),
+                ha=ha,
+                va="center",
+                fontsize=fontsize,
+                fontweight="bold",
+                color=col,
+                arrowprops={"arrowstyle": "-", "color": col, "lw": 0.8, "alpha": 0.65, "shrinkA": 2, "shrinkB": 4}
+                if needs_arrow
+                else None,
+                bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": "none", "alpha": 0.88},
+                zorder=8,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -535,10 +613,10 @@ def fig1_nfl_frontier(agg: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
         ys = [p[2] for p in nfl_points]
         ex = [p[3] for p in nfl_points]
         ey = [p[4] for p in nfl_points]
-        x_lo = min(min(x - e for x, e in zip(xs, ex)), -6.0) - 5.0
-        x_hi = max(max(x + e for x, e in zip(xs, ex)), 8.0) + 12.0
-        y_lo = min(min(y - e for y, e in zip(ys, ey)), -6.0) - 6.0
-        y_hi = max(max(y + e for y, e in zip(ys, ey)), 8.0) + 7.0
+        x_lo = min(min(x - e for x, e in zip(xs, ex)), -5.5) - 6.5
+        x_hi = max(max(x + e for x, e in zip(xs, ex)), 8.0) + 18.5
+        y_lo = min(min(y - e for y, e in zip(ys, ey)), -6.0) - 6.5
+        y_hi = max(max(y + e for y, e in zip(ys, ey)), 8.0) + 7.5
         ax_nfl.set_xlim(x_lo, x_hi)
         ax_nfl.set_ylim(y_lo, y_hi)
 
@@ -574,8 +652,17 @@ def fig1_nfl_frontier(agg: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
             lbl_txt = st["short"] if r_nfl is None else f"{st['short']} (R={r_nfl:+.2f})"
             label_items.append((dp1, dp32, lbl_txt, st["color"]))
 
+        # Align positive-x scatter labels in a clean right-hand column outside the vertical errorbar cluster
+        right_col_x = max(xs) + 0.14 * (x_hi - x_lo)
         _place_staggered_scatter_labels(
-            ax_nfl, label_items, x_span=(x_hi - x_lo), y_span=(y_hi - y_lo), fontsize=7.4
+            ax_nfl,
+            label_items,
+            x_span=(x_hi - x_lo),
+            y_span=(y_hi - y_lo),
+            fontsize=7.3,
+            side_mode="auto",
+            x_right_col=right_col_x,
+            min_dy_frac=0.088,
         )
         ax_nfl.text(
             x_hi - 0.03 * (x_hi - x_lo),
@@ -640,8 +727,8 @@ def fig2_kl_trajectory_envelope(agg: dict[str, Any], out_dir: Path) -> tuple[Pat
         if arm_k in q15 and len(q15[arm_k].get("trajectory_envelope") or []) >= 2
     ]
 
-    fig = plt.figure(figsize=(14.6, 4.9))
-    gs = GridSpec(1, 3, width_ratios=[1.05, 1.05, 1.12], wspace=0.28, figure=fig)
+    fig = plt.figure(figsize=(15.4, 5.0))
+    gs = GridSpec(1, 3, width_ratios=[1.08, 1.05, 1.15], wspace=0.28, figure=fig)
     ax_kl32 = fig.add_subplot(gs[0, 0])
     ax_kl1 = fig.add_subplot(gs[0, 1])
     ax_env = fig.add_subplot(gs[0, 2])
@@ -784,48 +871,84 @@ def fig2_kl_trajectory_envelope(agg: dict[str, Any], out_dir: Path) -> tuple[Pat
         b_p32_origin = float(t0_traj["pass32_ood"]) * 100.0
         ax_env.scatter([b_p1_origin], [b_p32_origin], marker="X", s=68, color=OKABE_ITO["black"], zorder=7)
 
-    kl_hi = max(max(all_kl, default=0.15) * 1.28, 0.08)
-    p32_lo = max(0.0, min(all_p32) - 5.0)
-    p32_hi = min(100.0, max(all_p32) + 7.0)
-    p1_lo = max(0.0, min(all_p1) - 5.0)
-    p1_hi = min(100.0, max(all_p1) + 7.0)
+    max_kl = max(all_kl, default=0.15)
+    kl_hi = max(max_kl * 1.56, 0.10)
+    kl_col = max_kl + 0.055 * kl_hi
+    p32_span_raw = max(max(all_p32) - min(all_p32), 8.0)
+    p32_lo = max(0.0, min(all_p32) - 0.22 * p32_span_raw)
+    p32_hi = min(100.0, max(all_p32) + 0.24 * p32_span_raw)
+    p1_span_raw = max(max(all_p1) - min(all_p1), 4.0)
+    p1_lo = max(0.0, min(all_p1) - 0.18 * p1_span_raw)
+    p1_hi = min(100.0, max(all_p1) + 0.26 * p1_span_raw)
 
-    ax_kl32.set_xlim(-0.004, kl_hi)
+    ax_kl32.set_xlim(-0.005, kl_hi)
     ax_kl32.set_ylim(p32_lo, p32_hi)
-    _place_staggered_scatter_labels(ax_kl32, end_kl32, x_span=kl_hi, y_span=(p32_hi - p32_lo), fontsize=7.3)
+    _place_staggered_scatter_labels(
+        ax_kl32,
+        end_kl32,
+        x_span=kl_hi,
+        y_span=(p32_hi - p32_lo),
+        fontsize=7.3,
+        side_mode="right",
+        x_right_col=kl_col,
+        min_dy_frac=0.092,
+    )
     ax_kl32.set_xlabel(r"Empirical Divergence $D_{\mathrm{KL}}(\pi_t \| \pi_0)$")
     ax_kl32.set_ylabel("Z3Spec OOD pass@32 (%)")
     ax_kl32.set_title("(a) KL Divergence vs. OOD pass@32", pad=8)
     ax_kl32.grid(True)
 
-    ax_kl1.set_xlim(-0.004, kl_hi)
+    kl_hi_p1 = max(max_kl * 1.44, 0.10)
+    kl_col_p1 = max_kl + 0.055 * kl_hi_p1
+    ax_kl1.set_xlim(-0.005, kl_hi_p1)
     ax_kl1.set_ylim(p1_lo, p1_hi)
-    _place_staggered_scatter_labels(ax_kl1, end_kl1, x_span=kl_hi, y_span=(p1_hi - p1_lo), fontsize=7.3)
+    _place_staggered_scatter_labels(
+        ax_kl1,
+        end_kl1,
+        x_span=kl_hi_p1,
+        y_span=(p1_hi - p1_lo),
+        fontsize=7.3,
+        side_mode="right",
+        x_right_col=kl_col_p1,
+        min_dy_frac=0.090,
+    )
     ax_kl1.set_xlabel(r"Empirical Divergence $D_{\mathrm{KL}}(\pi_t \| \pi_0)$")
     ax_kl1.set_ylabel("Z3Spec OOD pass@1 (%)")
     ax_kl1.set_title("(b) KL Divergence vs. OOD pass@1", pad=8)
     ax_kl1.grid(True)
 
-    p1_env_lo = max(0.0, p1_lo - 4.0)
-    p1_env_hi = min(100.0, p1_hi + 0.18 * max(p1_hi - p1_lo, 10.0))
+    max_p1_end = max((pt[0] for pt in end_env), default=max(all_p1))
+    p1_env_lo = max(0.0, min(all_p1) - 0.18 * p1_span_raw)
+    p1_env_hi = min(100.0, max_p1_end + 0.72 * p1_span_raw)
+    env_col_x = max_p1_end + 0.08 * (p1_env_hi - p1_env_lo)
     ax_env.set_xlim(p1_env_lo, p1_env_hi)
     ax_env.set_ylim(p32_lo, p32_hi)
     if b_p1_origin is not None and b_p32_origin is not None:
+        # Place Base pi_0 label cleanly inside the plot bounds below-right of the step-0 marker
+        bx_txt = b_p1_origin + 0.04 * (p1_env_hi - p1_env_lo)
+        by_txt = b_p32_origin - 0.15 * (p32_hi - p32_lo)
         ax_env.annotate(
-            "Base π₀\n(t=0)",
+            "Base π₀ (t=0)",
             xy=(b_p1_origin, b_p32_origin),
-            xytext=(b_p1_origin - 0.11 * (p1_env_hi - p1_env_lo), b_p32_origin - 0.08 * (p32_hi - p32_lo)),
-            ha="center",
+            xytext=(bx_txt, by_txt),
+            ha="left",
             va="top",
             fontsize=7.3,
             fontweight="bold",
             color=OKABE_ITO["black"],
-            arrowprops={"arrowstyle": "-", "color": OKABE_ITO["black"], "lw": 0.75, "alpha": 0.75},
-            bbox={"boxstyle": "round,pad=0.14", "facecolor": "white", "edgecolor": "none", "alpha": 0.85},
+            arrowprops={"arrowstyle": "-", "color": OKABE_ITO["black"], "lw": 0.8, "alpha": 0.75, "shrinkB": 4},
+            bbox={"boxstyle": "round,pad=0.14", "facecolor": "white", "edgecolor": "none", "alpha": 0.88},
             zorder=8,
         )
     _place_staggered_scatter_labels(
-        ax_env, end_env, x_span=(p1_env_hi - p1_env_lo), y_span=(p32_hi - p32_lo), fontsize=7.3
+        ax_env,
+        end_env,
+        x_span=(p1_env_hi - p1_env_lo),
+        y_span=(p32_hi - p32_lo),
+        fontsize=7.3,
+        side_mode="right",
+        x_right_col=env_col_x,
+        min_dy_frac=0.092,
     )
     ax_env.set_xlabel("Z3Spec OOD pass@1 (%)")
     ax_env.set_ylabel("Z3Spec OOD pass@32 (%)")
@@ -870,7 +993,7 @@ def fig3_mechanistic_ablations(agg: dict[str, Any], out_dir: Path) -> tuple[Path
         "ood_p32": (OKABE_ITO["green"], "", "Z3Spec OOD Δ pass@32"),
         "ood_p1": (OKABE_ITO["sky"], "\\\\", "Z3Spec OOD Δ pass@1"),
         "ref_p1": (OKABE_ITO["vermilion"], "..", "Narrow Ref Δ pass@1"),
-        "exec_acc": (OKABE_ITO["orange"], "xx", "Joint T_exec Δ acc"),
+        "exec_acc": (OKABE_ITO["orange"], "xx", r"Joint $T_{\mathrm{exec}}$ Δ acc"),
     }
 
     # --- (a) H3 Failure-Density Bands ---
@@ -917,7 +1040,7 @@ def fig3_mechanistic_ablations(agg: dict[str, Any], out_dir: Path) -> tuple[Path
     ]
     ex_present = [(k, lbl) for k, lbl in exec_arms if k in q15]
     if base is None or not ex_present:
-        _render_pending_panel(ax_exec, "(b) P1-G5 Causal Control (Falsify vs. Joint T_exec)", "Awaiting falsify / exec_only / dual / syn_exec")
+        _render_pending_panel(ax_exec, r"(b) P1-G5 Causal Control (Falsify vs. Joint $T_{\mathrm{exec}}$)", "Awaiting falsify / exec_only / dual / syn_exec")
     else:
         has_exec_delta = ("joint_exec_acc" in base) and any("joint_exec_acc" in q15[k] for k, _ in ex_present)
         metrics_b = [("z3_id_pass1", "id_p1"), ("z3_ood_pass32", "ood_p32")]
@@ -945,13 +1068,13 @@ def fig3_mechanistic_ablations(agg: dict[str, Any], out_dir: Path) -> tuple[Path
                 label=mlbl, error_kw={"elinewidth": 1.0, "ecolor": "#222222"},
             )
             groups_b.append((bars, vals_m, errs_m))
-        y_lo, y_hi = _annotate_grouped_bars(ax_exec, groups_b, fontsize=7.2)
-        _pad_ylim(ax_exec, min(y_lo, 0.0), max(y_hi, 2.0), top_frac=0.34, bot_frac=0.18)
+        y_lo, y_hi = _annotate_grouped_bars(ax_exec, groups_b, fontsize=7.3)
+        _pad_ylim(ax_exec, min(y_lo, 0.0), max(y_hi, 2.0), top_frac=0.35, bot_frac=0.18)
         ax_exec.axhline(0.0, color="#333333", linestyle="--", linewidth=0.9)
         ax_exec.set_xticks(x)
         ax_exec.set_xticklabels([lbl for _, lbl in ex_present])
         ax_exec.set_ylabel("Delta vs. Base π₀ (pp)")
-        ax_exec.set_title("(b) P1-G5 Causal Control: Falsification vs. Joint T_exec", pad=8)
+        ax_exec.set_title(r"(b) P1-G5 Causal Control: Falsification vs. Joint $T_{\mathrm{exec}}$", pad=8)
         ax_exec.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, edgecolor="#E2E8F0", ncol=2, fontsize=7.8)
         ax_exec.grid(axis="y")
 
@@ -1023,7 +1146,7 @@ def fig3_mechanistic_ablations(agg: dict[str, Any], out_dir: Path) -> tuple[Path
                 label=mlbl, error_kw={"elinewidth": 1.0, "ecolor": "#222222"},
             )
             groups_d.append((bars, vals_m, errs_m))
-        y_lo, y_hi = _annotate_grouped_bars(ax_spur, groups_d, fontsize=6.9)
+        y_lo, y_hi = _annotate_grouped_bars(ax_spur, groups_d, fontsize=7.2)
         ax_spur.axhspan(-2.5, 2.5, color=OKABE_ITO["gray"], alpha=0.14, zorder=0, label="KC5 Null Band (±2.5 pp)")
         ax_spur.axhline(0.0, color="#333333", linestyle="--", linewidth=0.9)
         ax_spur.axhline(2.5, color="#666666", linestyle=":", linewidth=1.0)
@@ -1050,8 +1173,8 @@ def fig3_mechanistic_ablations(agg: dict[str, Any], out_dir: Path) -> tuple[Path
 
 def fig4_cross_family_and_ood_transfer(agg: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
     """Figure 4: Cross-family (Qwen1.5B, SmolLM3-3B, Qwen3-4B) + Real-Python transfer (PyRefute, HE+, MBPP+, CRUX)."""
-    fig = plt.figure(figsize=(15.4, 5.1))
-    gs = GridSpec(1, 3, width_ratios=[1.12, 0.72, 1.50], wspace=0.27, figure=fig)
+    fig = plt.figure(figsize=(16.0, 5.2))
+    gs = GridSpec(1, 3, width_ratios=[1.22, 0.72, 1.56], wspace=0.28, figure=fig)
     ax_fam = fig.add_subplot(gs[0, 0])
     ax_pyr = fig.add_subplot(gs[0, 1])
     ax_pub = fig.add_subplot(gs[0, 2])
@@ -1138,7 +1261,7 @@ def fig4_cross_family_and_ood_transfer(agg: dict[str, Any], out_dir: Path) -> tu
     pyr_items: list[tuple[str, str, str, float, float]] = []
     if "base" in q15 and "pyrefute_p1" in (q15["base"].get("public_ood") or {}):
         m = q15["base"]["public_ood"]["pyrefute_p1"]
-        pyr_items.append(("base", "Base\nπ₀", "base", float(m["mean"]) * 100.0, float(m.get("sd", 0.0)) * 100.0))
+        pyr_items.append(("base", "Base\n($\\pi_0$)", "base", float(m["mean"]) * 100.0, float(m.get("sd", 0.0)) * 100.0))
     if "pyrefute_forward" in q15 and "pyrefute_p1" in (q15["pyrefute_forward"].get("public_ood") or {}):
         m = q15["pyrefute_forward"]["public_ood"]["pyrefute_p1"]
         pyr_items.append(("forward_only", "PyRefute\nForward", "forward_only", float(m["mean"]) * 100.0, float(m.get("sd", 0.0)) * 100.0))
@@ -1152,10 +1275,11 @@ def fig4_cross_family_and_ood_transfer(agg: dict[str, Any], out_dir: Path) -> tu
         x = np.arange(len(pyr_items))
         vals = [p[3] for p in pyr_items]
         errs = [p[4] for p in pyr_items]
+        has_err = any(e > 0.0 for e in errs)
         colors = [ARM_STYLE[p[2]]["color"] for p in pyr_items]
         hatches = [ARM_STYLE[p[2]]["hatch"] for p in pyr_items]
         bars = ax_pyr.bar(
-            x, vals, width=0.56, yerr=errs, capsize=3,
+            x, vals, width=0.56, yerr=(errs if has_err else None), capsize=(3 if has_err else 0),
             color=colors, edgecolor="#222222", linewidth=0.7,
             error_kw={"elinewidth": 1.0, "ecolor": "#222222"},
         )
@@ -1219,8 +1343,8 @@ def fig4_cross_family_and_ood_transfer(agg: dict[str, Any], out_dir: Path) -> tu
             if arm_k not in legend_handles:
                 legend_handles[arm_k] = bars
 
-        y_lo, y_hi = _annotate_grouped_bars(ax_pub, groups_pub, fmt="{:+.1f}", fontsize=6.6)
-        _pad_ylim(ax_pub, min(y_lo, 0.0), max(y_hi, 3.0), top_frac=0.24, bot_frac=0.18)
+        y_lo, y_hi = _annotate_grouped_bars(ax_pub, groups_pub, fmt="{:+.1f}", fontsize=7.0, use_bbox=True)
+        _pad_ylim(ax_pub, min(y_lo, 0.0), max(y_hi, 3.0), top_frac=0.25, bot_frac=0.18)
         ax_pub.axhline(0.0, color="#333333", linestyle="--", linewidth=0.9)
         ax_pub.set_xticks(x)
         ax_pub.set_xticklabels([bl for _, bl in bp])

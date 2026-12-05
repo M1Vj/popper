@@ -19,12 +19,55 @@ Outcome-based Reinforcement Learning with Verifiable Rewards (**RLVR**) reliably
 ### Five Methodological Pillars
 
 1. **Zero-Contamination Procedural & Real-Python Environments:**
-   - **`Z3Spec-1000`** (`src/popper/data/z3spec_1000.json`): **1,200/1,200** `z3_unsat`-verified procedural Python specifications (`400` `train_syn`, `400` `train_ref`, `200` `id_test`, `200` depth-3 `ood_test`; `0%` SHA-256 overlap) cleanly partitioning exact Python floor-division/modulo `QF_LIA` from unsigned 8-bit `QF_BV` with a zero-false-negative 128-vector sandbox fallback and `100.0%` exact-grid-certified pure single-site AST mutants across three $\epsilon$-bands (`coarse` $[0.15, 0.40]$, `narrow` $[0.005, 0.02]$, `ultra_thin` $(0, 0.002)$).
-   - **`PyRefute-600`** (`src/popper/data/pyrefute_600.json`): **487 verified non-constant real-Python tasks** (`341` train / `146` test: `226` `mbpp_disjoint` + `261` primitive-typed `LeetCodeDataset`; **319** natural single-site AST mutants: `223` train / `96` test) with offline pre-frozen 64-vector Hypothesis oracles and programmatic **0 task-ID / 0 normalized AST-hash overlap** against `MBPP+` and `HumanEval+`.
+   - **`Z3Spec-1000`** (`src/popper/data/z3spec_1000.json`, seed `20261204`): **1,200/1,200** `z3_unsat`-verified procedural Python specifications (`400` `train_syn`, `400` `train_ref`, `200` `id_test`, `200` depth-3 `ood_test`; `0%` SHA-256 overlap across 5 balanced algorithmic families) cleanly partitioning exact Python floor-division/modulo `QF_LIA` from unsigned 8-bit `QF_BV`. Commit `36816c6` pairs a two-stage Z3 tactic pipeline (`simplify` + `solve-eqs` + `smt`/`qfbv`, escalating on `unknown` to `QF_NIA` / `QF_BV`) with path-sensitive `Raise`/`Assert` guards, bounded `ListComp`/`GeneratorExp`/`range` lowering, helper `FunctionDef`/subscript/`sorted`/`round` parity, and a zero-false-negative 128-vector sandbox fallback. All mutants are `100.0%` exact-grid-certified pure single-site AST perturbations across three $\epsilon$-bands (`coarse` $[0.15, 0.40]$: `800` train / `200` ID test; `narrow` $[0.005, 0.02]$: `800` train / `200` ID test; `ultra_thin` $(0, 0.002)$: `770` train / `191` ID test).
+   - **`PyRefute-600`** (`src/popper/data/pyrefute_600.json`): **487 verified non-constant real-Python tasks** (`341` train / `146` test: `226` `mbpp_disjoint` + `261` primitive-typed `LeetCodeDataset`; **319** natural single-site AST mutants: `223` train / `96` test) with offline pre-frozen Hypothesis + edge-case oracles (up to 64 vectors/task) and programmatic **0 task-ID / 0 normalized AST-hash overlap** against `MBPP+` and `HumanEval+`.
 2. **Joint Spec+Code Execution Control ($\mathcal{T}_{\text{exec}}$):** Presents the exact same $(S, P_\epsilon)$ pair plus a balanced 50/50 agreeing/disagreeing input $x_0$, requiring joint prediction of $(S(x_0), P_\epsilon(x_0))$ with zero inverse counterexample search.
 3. **Scale-Matched Unbiased Dr.GRPO vs. Faithful NOPO (`arXiv:2611.17287`):** Strictly binary rewards $r \in \{0, 1\}$, length-unbiased Dr.GRPO ($\beta_{\text{KL}} = 0$, DAPO clip `[0.20, 0.28]`), and analytically gradient-scale-matched reference-relative sequence-level `NOPO`.
 4. **`P0-G5` Full Trajectory-Envelope & KL-Matched Evaluation:** Evaluates primary arms across intermediate checkpoints `steps {0, 20, 40, 50, 75, 100}` (explicitly including equal-6,400-forward-rollout `Forward-Only @ step 50`) and true on-policy reverse KL $D_{\text{KL}}(\pi_t \Vert \pi_0)$ via the Schulman $k_3$ estimator.
-5. **Cross-Family & Scale Replication:** `Qwen2.5-Coder-1.5B-Instruct` (Full-Parameter `bf16` + 8-bit AdamW), `HuggingFaceTB/SmolLM3-3B` (LoRA `r=32`, `/no_think` + static `/system_override` anti-drift lock), and `Qwen/Qwen3-4B` (LoRA `r=32`, `/no_think`), plus zero-shot transfer to `HumanEval+`, `MBPP+`, and `CRUXEval-I/O`.
+5. **Cross-Family Replication & Deterministic VRAM Discipline:** `Qwen2.5-Coder-1.5B-Instruct` (Full-Parameter `bf16` + 8-bit AdamW), `HuggingFaceTB/SmolLM3-3B` (LoRA `r=32`, `/no_think` + static `/system_override` anti-drift lock), and `Qwen/Qwen3-4B` (LoRA `r=32`, `/no_think`), plus zero-shot transfer to `HumanEval+`, `MBPP+`, and `CRUXEval-I/O`. Commit `2d61c29` keeps non-reentrant gradient checkpointing enabled below `70 GB` VRAM with VRAM-tiered micro-batches and automatic training micro-batch OOM backoff so exact length-unbiased updates never drop rollouts.
+
+### End-to-End Pipeline Architecture
+
+```mermaid
+flowchart TB
+    subgraph ENV["1. Zero-Contamination Precomputed Environments"]
+        Z3["Z3Spec-1000 (1,200 specs; 5 families; exact-grid pure-AST mutants)"]
+        PR["PyRefute-600 (487 tasks; 319 mutants; 0% EvalPlus overlap)"]
+    end
+
+    subgraph VER["2. Deterministic Binary Verifiers (r in {0, 1})"]
+        VS["T_syn: Z3 simplify+solve-eqs / QF_NIA / QF_BV + 128-Vec Fallback"]
+        VR["T_ref(eps): Pure-AST Witness Check (< 1 ms, zero exec/eval)"]
+        VE["T_exec: Joint (S(x_0), P_eps(x_0)) Execution Control"]
+        SB["Root-Safe Linux Subprocess Sandbox (AST gate, PGID RSS/CPU, FD channel)"]
+        VS --> SB
+    end
+
+    subgraph RL["3. Compute-Matched RLVR & Causal Controls (Remote GPU Leases)"]
+        DR["Dr.GRPO (DAPO clip [0.20, 0.28], beta_KL=0) & Scale-Matched NOPO"]
+        VM["VRAM Discipline (< 70 GB grad_ckpt + micro-batch OOM auto-backoff)"]
+        DR --- VM
+    end
+
+    subgraph AUD["4. SHA-256 Provenance, Analysis & Zero-Defect Verification"]
+        MF["SHA-256 Run Manifests (results/manifests/*.json)"]
+        AN["analyze_results.py (10k Bootstrap CIs, P0-G5 Envelopes, H1-H4/KC1-KC6)"]
+        FG["generate_paper_figures.py (300-DPI PNG + SVG)"]
+        VF["verify_paper_numbers.py (--sync / --check --check-gfm)"]
+        MF --> AN --> FG --> VF
+    end
+
+    Z3 --> VER
+    PR --> VER
+    VER --> RL --> MF
+```
+
+### Verified On-Disk Environment Inventory
+
+| Dataset | Artifact Path | Total Items | Split Partition | Mutants (Pure-AST) | Overlap / Soundness Audit |
+|---|---|---:|---|---:|---|
+| `Z3Spec-1000` | `src/popper/data/z3spec_1000.json` | `1,200` specs | `400` `train_syn` / `400` `train_ref` / `200` `id_test` / `200` `ood_test` | `800/200` (`coarse`), `800/200` (`narrow`), `770/191` (`ultra_thin`) | `0` cross-split SHA-256 overlaps; `100.0%` `exact_enum` & pure-AST |
+| `PyRefute-600` | `src/popper/data/pyrefute_600.json` | `487` tasks | `341` `train` / `146` `test` (`226` `mbpp_disjoint` + `261` `leetcode`) | `319` (`223` train / `96` test) | `0` task-ID & `0` normalized AST-hash overlaps vs. `MBPP+`/`HumanEval+` |
 
 ---
 
@@ -136,16 +179,20 @@ popper/
 
 ## Quickstart
 
-### 1. Local Setup & Unit Tests (CPU-Only, Zero Downloads)
+### 1. Local Setup, Unit Tests & Pre-GPU Verification (CPU-Only, Zero Downloads)
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run all 6 offline verification suites (Z3 soundness, sandbox escape resistance,
+# Run all 6 offline verification suites (Z3 soundness & tactics, sandbox escape resistance,
 # EvalPlus zero-overlap, SmolLM3 anti-drift & Dr.GRPO/NOPO scale invariance, NFL/stats, manifests)
 pytest -q
+
+# Run the 200+ check strict verifier in pre-GPU mode (validates marker balance, BibTeX schema,
+# on-disk dataset stats, manifest SHA-256s, repo-wide zero-PII/paths, GFM/LaTeX & live gh /markdown)
+python scripts/verify_paper_numbers.py --check --allow-pending --check-gfm
 ```
 
 ### 2. Reproducing the Remote Colab GPU Campaign (`scripts/mega_burst.py`)

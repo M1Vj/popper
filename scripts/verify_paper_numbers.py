@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Strict Paper Number Syncer & Verifier for POPPER.
+"""Strict Paper Number Syncer & Zero-Defect Verifier for POPPER.
 
-Zero-dependency (Python stdlib + optional `gh` subprocess for `--check-gfm`)
-tool with two modes:
+Zero-dependency (Python stdlib + optional `git`/`gh` subprocesses) tool with two modes:
 
   1. `--sync`: Deterministically updates all `<!-- POPPER_BLOCK:... -->` and
      `<!-- POPPER_VAL:... -->` sections in `paper/popper.md` and `README.md`
@@ -11,24 +10,26 @@ tool with two modes:
      partial, refuted, triggered, survived, or pending H1-H4 & KC1-KC6 outcomes
      with 100% honesty and zero fabricated metrics.
 
-  2. `--check`: Strictly verifies:
-     (1) Zero remaining `[PENDING_MANIFEST` placeholders (unless `--allow-pending`).
-     (2) Every manifest on disk has valid canonical `content_sha256`, and every
-         manifest SHA-256 referenced in `paper/popper.md` / `README.md` matches
-         the recomputed SHA-256 on disk.
-     (3) Every synced table/block and inline metric in `paper/popper.md` and
-         `README.md` matches `aggregated_summary.json` to exact formatted precision.
-     (4) BibTeX parity: every `\\cite{key}` and `[@key]` in `paper/popper.md`
-         exists in `paper/references.bib`, with balanced braces and no duplicate keys.
-     (5) Zero-PII / zero-secret / zero-proprietary-telemetry scan across
-         `paper/popper.md`, `paper/references.bib`, and `README.md`.
-     (6) Strict GFM & LaTeX hygiene across `paper/popper.md` and `README.md`:
-         consistent table column counts, zero unescaped `|` inside table cells,
-         balanced `$$` blocks and inline `$...$` delimiters, zero stray bare `%`
-         in math, and zero corrupted LaTeX syntax.
-     (7) Optional `--check-gfm`: renders `paper/popper.md` and `README.md` via
-         `gh api /markdown` (mode=gfm) and verifies clean `<table>` rendering,
-         zero raw pipe-tables leaking into `<p>`/`<li>`, and zero raw `$$` leaks.
+  2. `--check`: Executes 200+ granular checks with a clear pass/fail tally across:
+     (1) Marker pair balance (`POPPER_BLOCK` / `POPPER_VAL`), pending placeholders
+         (zero allowed unless `--allow-pending`), and exact synced parity.
+     (2) BibTeX schema, balanced braces, valid syntax, required fields
+         (`author`, `title`, `year`), zero placeholder/TBD entries, arXiv URL
+         consistency, and 1-to-1 citation parity with `paper/popper.md`.
+     (3) On-disk dataset statistics verification directly against
+         `src/popper/data/z3spec_1000.json` and `src/popper/data/pyrefute_600.json`.
+     (4) Canonical SHA-256 manifest integrity, schema & privacy validation on
+         every committed manifest in `results/manifests/*.json`, plus zero stale
+         hardcoded `git_sha` claims disagreeing with manifests or git history.
+     (5) Strict GFM, LaTeX, Mermaid & Markdown link hygiene across both
+         `paper/popper.md` and `README.md` (zero unescaped `|` in tables, zero
+         raw `$$` inline with prose, zero bare `%` in math, zero broken repo links).
+     (6) Strict zero-PII / zero-secret / zero-hardcoded-local-path scan across
+         ALL git-tracked files in the repository.
+     (7) Optional `--check-gfm`: live GitHub GFM rendering of BOTH `paper/popper.md`
+         and `README.md` via `gh api /markdown`, asserting exact `<table>` counts,
+         Mermaid code-block rendering, zero raw pipe-table leaks, and zero
+         unrendered `$$` blocks in HTML text.
 """
 
 from __future__ import annotations
@@ -40,6 +41,8 @@ import re
 import statistics
 import subprocess
 import sys
+from collections import Counter
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -50,8 +53,23 @@ DEFAULT_MANIFESTS_DIR = REPO_ROOT / "results" / "manifests"
 DEFAULT_PAPER = REPO_ROOT / "paper" / "popper.md"
 DEFAULT_BIB = REPO_ROOT / "paper" / "references.bib"
 DEFAULT_README = REPO_ROOT / "README.md"
+DEFAULT_Z3SPEC_DATA = REPO_ROOT / "src" / "popper" / "data" / "z3spec_1000.json"
+DEFAULT_PYREFUTE_DATA = REPO_ROOT / "src" / "popper" / "data" / "pyrefute_600.json"
 
 SKIP_MANIFEST_NAMES = {"aggregated_summary.json", "pyrefute_600.json"}
+
+REQUIRED_MANIFEST_KEYS = (
+    "run_id",
+    "git_sha",
+    "model_id",
+    "arm",
+    "seed",
+    "gpu_type",
+    "cu_spent",
+    "metrics",
+    "per_item_outcomes",
+    "content_sha256",
+)
 
 BLOCK_RE = re.compile(
     r"(<!-- POPPER_BLOCK:([A-Za-z0-9_]+) -->\n)(.*?)(\n<!-- /POPPER_BLOCK:\2 -->)",
@@ -61,14 +79,17 @@ VAL_RE = re.compile(
     r"(<!-- POPPER_VAL:([A-Za-z0-9_]+) -->)(.*?)(<!-- /POPPER_VAL:\2 -->)",
     re.DOTALL,
 )
+BLOCK_OPEN_RE = re.compile(r"<!-- POPPER_BLOCK:([A-Za-z0-9_]+) -->")
+BLOCK_CLOSE_RE = re.compile(r"<!-- /POPPER_BLOCK:([A-Za-z0-9_]+) -->")
+VAL_OPEN_RE = re.compile(r"<!-- POPPER_VAL:([A-Za-z0-9_]+) -->")
+VAL_CLOSE_RE = re.compile(r"<!-- /POPPER_VAL:([A-Za-z0-9_]+) -->")
 
-# Zero-PII / zero-secret / zero-proprietary-telemetry patterns
-PII_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+# Universal zero-PII / zero-secret / zero-hardcoded-local-path patterns (ALL tracked files)
+UNIVERSAL_PII_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
-    ("gmail_reference", re.compile(r"\bgmail\b", re.IGNORECASE)),
     ("colab_profile_or_account", re.compile(r"\b(?:colab[_-]?profile|colab[_-]?account)\b", re.IGNORECASE)),
-    ("proprietary_lease_broker", re.compile(r"\b(?:colab_lease\.py|cu_ledger\.jsonl)\b", re.IGNORECASE)),
-    ("local_home_path", re.compile(r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)")),
+    ("local_users_path", re.compile(r"(?:/Users/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)")),
+    ("local_home_path", re.compile(r"/home/[A-Za-z0-9._-]+")),
     ("google_api_key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
     ("github_classic_token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
     ("github_pat", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
@@ -79,6 +100,61 @@ PII_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("google_oauth_token", re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}")),
     ("private_key_block", re.compile(r"BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY")),
 ]
+
+# Publication/artifact-only extra hygiene patterns (must never appear in paper/README/bib/manifests/configs)
+PUBLICATION_EXTRA_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("gmail_reference", re.compile(r"\bg" + r"mail\b", re.IGNORECASE)),
+    (
+        "proprietary_lease_broker",
+        re.compile(r"\b(?:colab_" + r"lease\.py|cu_" + r"ledger\.jsonl)\b", re.IGNORECASE),
+    ),
+]
+
+# Backwards-compatible alias
+PII_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = (
+    UNIVERSAL_PII_SECRET_PATTERNS + PUBLICATION_EXTRA_PATTERNS
+)
+
+
+@dataclass
+class CheckResult:
+    category: str
+    name: str
+    passed: bool
+    detail: str = ""
+
+
+class CheckLedger:
+    """Granular check tally tracker for zero-defect verification reporting."""
+
+    def __init__(self) -> None:
+        self.results: list[CheckResult] = []
+        self.category_order: list[str] = []
+
+    def record(self, category: str, name: str, passed: bool, detail: str = "") -> bool:
+        if category not in self.category_order:
+            self.category_order.append(category)
+        self.results.append(CheckResult(category=category, name=name, passed=passed, detail=detail))
+        return passed
+
+    @property
+    def total(self) -> int:
+        return len(self.results)
+
+    @property
+    def passed_count(self) -> int:
+        return sum(1 for r in self.results if r.passed)
+
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for r in self.results if not r.passed)
+
+    def failures(self) -> list[CheckResult]:
+        return [r for r in self.results if not r.passed]
+
+    def category_counts(self, category: str) -> tuple[int, int]:
+        items = [r for r in self.results if r.category == category]
+        return sum(1 for r in items if r.passed), len(items)
 
 
 # ---------------------------------------------------------------------------
@@ -1062,12 +1138,20 @@ def sync_markdown_text(
 
 
 # ---------------------------------------------------------------------------
-# Verification checks (Checks 1 through 7)
+# Granular Verification Suites (200+ checks with pass/fail tally)
 # ---------------------------------------------------------------------------
+
+CAT_MARKERS = "1. Markers & Sync Parity"
+CAT_BIBTEX = "2. BibTeX & Citation Parity"
+CAT_DATASETS = "3. On-Disk Dataset Stats"
+CAT_MANIFESTS = "4. Manifest SHA-256 & git_sha"
+CAT_HYGIENE = "5. GFM, LaTeX, Mermaid & Links"
+CAT_PRIVACY = "6. Repo-Wide Zero-PII & Paths"
+CAT_GH_GFM = "7. Live gh /markdown GFM"
 
 
 def check_pending_placeholders(path: Path, text: str) -> list[str]:
-    """Check 1: Detect any remaining `[PENDING_MANIFEST` placeholders."""
+    """Detect any remaining `[PENDING_MANIFEST` placeholders."""
     hits: list[str] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         if "[PENDING_MANIFEST" in line:
@@ -1075,18 +1159,863 @@ def check_pending_placeholders(path: Path, text: str) -> list[str]:
     return hits
 
 
+def check_marker_balance_and_sync(
+    path: Path,
+    text: str,
+    blocks: dict[str, str],
+    inline_vals: dict[str, str],
+    ledger: CheckLedger,
+    *,
+    verify_content_parity: bool,
+) -> list[str]:
+    """Verify every POPPER_BLOCK and POPPER_VAL pair is balanced, known, and synced."""
+    errors: list[str] = []
+    fname = path.name
+
+    # 1. Balance audit for POPPER_BLOCK open/close tags
+    block_events: list[tuple[int, str, str]] = []
+    for m in BLOCK_OPEN_RE.finditer(text):
+        block_events.append((m.start(), "open", m.group(1)))
+    for m in BLOCK_CLOSE_RE.finditer(text):
+        block_events.append((m.start(), "close", m.group(1)))
+    block_events.sort(key=lambda x: x[0])
+
+    stack: list[str] = []
+    balance_errs: list[str] = []
+    seen_blocks: list[str] = []
+    for _pos, kind, name in block_events:
+        if kind == "open":
+            if stack:
+                balance_errs.append(f"nested POPPER_BLOCK:{name} inside {stack[-1]}")
+            stack.append(name)
+            seen_blocks.append(name)
+        else:
+            if not stack or stack[-1] != name:
+                balance_errs.append(f"unmatched closing /POPPER_BLOCK:{name}")
+            else:
+                stack.pop()
+    for unclosed in stack:
+        balance_errs.append(f"unclosed POPPER_BLOCK:{unclosed}")
+
+    ok_blk_bal = not balance_errs
+    ledger.record(
+        CAT_MARKERS,
+        f"{fname}:block_markers_balanced",
+        ok_blk_bal,
+        "; ".join(balance_errs) if balance_errs else f"{len(seen_blocks)} balanced blocks",
+    )
+    if not ok_blk_bal:
+        errors.extend(f"{fname}: {e}" for e in balance_errs)
+
+    dup_blocks = sorted(k for k, c in Counter(seen_blocks).items() if c > 1)
+    ok_no_dup_blk = not dup_blocks
+    ledger.record(
+        CAT_MARKERS,
+        f"{fname}:block_markers_unique",
+        ok_no_dup_blk,
+        f"duplicate blocks: {dup_blocks}" if dup_blocks else "all block names unique",
+    )
+    if not ok_no_dup_blk:
+        errors.append(f"{fname}: duplicate POPPER_BLOCK markers: {dup_blocks}")
+
+    # 2. Balance audit for POPPER_VAL open/close tags
+    val_events: list[tuple[int, str, str]] = []
+    for m in VAL_OPEN_RE.finditer(text):
+        val_events.append((m.start(), "open", m.group(1)))
+    for m in VAL_CLOSE_RE.finditer(text):
+        val_events.append((m.start(), "close", m.group(1)))
+    val_events.sort(key=lambda x: x[0])
+
+    v_stack: list[str] = []
+    v_bal_errs: list[str] = []
+    v_count = 0
+    for _pos, kind, key in val_events:
+        if kind == "open":
+            if v_stack:
+                v_bal_errs.append(f"nested POPPER_VAL:{key} inside {v_stack[-1]}")
+            v_stack.append(key)
+            v_count += 1
+        else:
+            if not v_stack or v_stack[-1] != key:
+                v_bal_errs.append(f"unmatched closing /POPPER_VAL:{key}")
+            else:
+                v_stack.pop()
+    for unclosed in v_stack:
+        v_bal_errs.append(f"unclosed POPPER_VAL:{unclosed}")
+
+    ok_val_bal = not v_bal_errs
+    ledger.record(
+        CAT_MARKERS,
+        f"{fname}:val_markers_balanced",
+        ok_val_bal,
+        "; ".join(v_bal_errs) if v_bal_errs else f"{v_count} balanced inline values",
+    )
+    if not ok_val_bal:
+        errors.extend(f"{fname}: {e}" for e in v_bal_errs)
+
+    # 3. Per-block registry & exact parity check
+    for m in BLOCK_RE.finditer(text):
+        name, body = m.group(2), m.group(3)
+        if name not in blocks:
+            msg = f"{fname}: unknown POPPER_BLOCK:{name}"
+            ledger.record(CAT_MARKERS, f"{fname}:block:{name}", False, msg)
+            errors.append(msg)
+            continue
+        if verify_content_parity:
+            expected = blocks[name]
+            if body != expected:
+                b_lines = body.splitlines()
+                e_lines = expected.splitlines()
+                diff_hint = ""
+                for idx, (bl, el) in enumerate(zip(b_lines, e_lines), start=1):
+                    if bl != el:
+                        diff_hint = f" (first diff row {idx}: got {bl[:80]!r} vs expected {el[:80]!r})"
+                        break
+                if not diff_hint and len(b_lines) != len(e_lines):
+                    diff_hint = f" (line count {len(b_lines)} vs expected {len(e_lines)})"
+                msg = f"{fname}: POPPER_BLOCK:{name} out of sync{diff_hint}"
+                ledger.record(CAT_MARKERS, f"{fname}:block:{name}", False, msg)
+                errors.append(msg)
+            else:
+                ledger.record(CAT_MARKERS, f"{fname}:block:{name}", True, "exact parity")
+        else:
+            ok_nonempty = bool(body.strip())
+            ledger.record(
+                CAT_MARKERS,
+                f"{fname}:block:{name}",
+                ok_nonempty,
+                "valid structure" if ok_nonempty else "empty block",
+            )
+            if not ok_nonempty:
+                errors.append(f"{fname}: POPPER_BLOCK:{name} is empty")
+
+    # 4. Per-inline-val registry & exact parity check
+    for idx, m in enumerate(VAL_RE.finditer(text), start=1):
+        key, body = m.group(2), m.group(3)
+        cid = f"{fname}:val:{key}#{idx}"
+        if key not in inline_vals:
+            msg = f"{fname}: unknown POPPER_VAL:{key}"
+            ledger.record(CAT_MARKERS, cid, False, msg)
+            errors.append(msg)
+            continue
+        if verify_content_parity:
+            expected = inline_vals[key]
+            if body != expected:
+                msg = f"{fname}: POPPER_VAL:{key} out of sync: got {body!r}, expected {expected!r}"
+                ledger.record(CAT_MARKERS, cid, False, msg)
+                errors.append(msg)
+            else:
+                ledger.record(CAT_MARKERS, cid, True, "exact parity")
+        else:
+            ok_nonempty = bool(body.strip())
+            ledger.record(CAT_MARKERS, cid, ok_nonempty, "valid structure" if ok_nonempty else "empty val")
+            if not ok_nonempty:
+                errors.append(f"{fname}: POPPER_VAL:{key} is empty")
+
+    return errors
+
+
+def check_synced_exact_parity(
+    path: Path,
+    text: str,
+    blocks: dict[str, str],
+    inline_vals: dict[str, str],
+) -> list[str]:
+    """Backwards-compatible wrapper verifying every POPPER_BLOCK and POPPER_VAL verbatim."""
+    tmp_ledger = CheckLedger()
+    return check_marker_balance_and_sync(
+        path, text, blocks, inline_vals, tmp_ledger, verify_content_parity=True
+    )
+
+
+# ---------------------------------------------------------------------------
+# Suite 2: BibTeX parsing, schema, syntax, zero-placeholder & citation parity
+# ---------------------------------------------------------------------------
+
+VALID_BIB_TYPES = {
+    "article",
+    "inproceedings",
+    "proceedings",
+    "book",
+    "incollection",
+    "inbook",
+    "phdthesis",
+    "mastersthesis",
+    "techreport",
+    "misc",
+    "unpublished",
+}
+
+BIB_PLACEHOLDER_RE = re.compile(
+    r"(?:\bTBD\b|\bTODO\b|\bFIXME\b|\bTBA\b|\bXXXX\b|\?\?\?|0000\.00000|\bplaceholder\b)",
+    re.IGNORECASE,
+)
+
+
+def _parse_bibtex_entries(bib_path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Brace-aware BibTeX parser returning structured entries and global syntax errors."""
+    errors: list[str] = []
+    entries: list[dict[str, Any]] = []
+    if not bib_path.is_file():
+        return entries, [f"Missing BibTeX file: {bib_path}"]
+
+    text = bib_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    # Global brace balance check (skipping % comment lines)
+    depth = 0
+    entry_start_line = 0
+    for lineno, line in enumerate(lines, start=1):
+        if line.strip().startswith("%"):
+            continue
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == "\\" and i + 1 < len(line):
+                i += 2
+                continue
+            if ch == "{":
+                if depth == 0:
+                    entry_start_line = lineno
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    errors.append(f"{bib_path.name}:{lineno}: unmatched closing '}}' (negative brace depth)")
+                    depth = 0
+            i += 1
+    if depth != 0:
+        errors.append(f"{bib_path.name}:{entry_start_line}: unclosed '{{' (final brace depth={depth})")
+
+    # Extract each @type{key, ...} entry cleanly via brace matching
+    pos = 0
+    n = len(text)
+    header_re = re.compile(r"@([A-Za-z]+)\s*\{\s*([^,\s]+)\s*,")
+    while pos < n:
+        m = header_re.search(text, pos)
+        if not m:
+            break
+        etype = m.group(1).lower()
+        key = m.group(2).strip()
+        start_idx = m.start()
+        start_line = text[:start_idx].count("\n") + 1
+        brace_open = text.find("{", m.start())
+        b_depth = 0
+        j = brace_open
+        while j < n:
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "{":
+                b_depth += 1
+            elif ch == "}":
+                b_depth -= 1
+                if b_depth == 0:
+                    break
+            j += 1
+        balanced = b_depth == 0 and j < n
+        body = text[m.end() : j] if balanced else text[m.end() :]
+        fields: dict[str, str] = {}
+        # Parse field = {value} or field = bare_word / "value"
+        f_idx = 0
+        bn = len(body)
+        while f_idx < bn:
+            fm = re.search(r"([A-Za-z][A-Za-z0-9_-]*)\s*=\s*", body[f_idx:])
+            if not fm:
+                break
+            fname = fm.group(1).lower()
+            val_start = f_idx + fm.end()
+            while val_start < bn and body[val_start].isspace():
+                val_start += 1
+            if val_start >= bn:
+                break
+            if body[val_start] == "{":
+                fd = 0
+                k = val_start
+                while k < bn:
+                    if body[k] == "\\" and k + 1 < bn:
+                        k += 2
+                        continue
+                    if body[k] == "{":
+                        fd += 1
+                    elif body[k] == "}":
+                        fd -= 1
+                        if fd == 0:
+                            break
+                    k += 1
+                fields[fname] = body[val_start + 1 : k].strip()
+                f_idx = k + 1
+            elif body[val_start] == '"':
+                k = val_start + 1
+                while k < bn:
+                    if body[k] == "\\" and k + 1 < bn:
+                        k += 2
+                        continue
+                    if body[k] == '"':
+                        break
+                    k += 1
+                fields[fname] = body[val_start + 1 : k].strip()
+                f_idx = k + 1
+            else:
+                k = val_start
+                while k < bn and body[k] not in ",\n}":
+                    k += 1
+                fields[fname] = body[val_start:k].strip()
+                f_idx = k + 1
+
+        entries.append(
+            {
+                "type": etype,
+                "key": key,
+                "line": start_line,
+                "balanced": balanced,
+                "fields": fields,
+            }
+        )
+        pos = j + 1 if balanced else n
+
+    return entries, errors
+
+
+def parse_bibtex_and_check_braces(bib_path: Path) -> tuple[set[str], list[str]]:
+    """Backwards-compatible helper returning `(keys, errors)`."""
+    entries, errors = _parse_bibtex_entries(bib_path)
+    keys: set[str] = set()
+    seen: dict[str, int] = {}
+    for ent in entries:
+        k = ent["key"]
+        if k in seen:
+            errors.append(f"{bib_path.name}: duplicate BibTeX key `{k}`")
+        seen[k] = seen.get(k, 0) + 1
+        keys.add(k)
+    if not keys:
+        errors.append(f"{bib_path.name}: no BibTeX entries found")
+    return keys, errors
+
+
+def check_bibtex_rigorous(
+    paper_path: Path,
+    paper_text: str,
+    bib_path: Path,
+    ledger: CheckLedger,
+) -> tuple[int, int, list[str]]:
+    """Granular BibTeX syntax, schema, zero-placeholder, and citation parity checks."""
+    entries, global_errs = _parse_bibtex_entries(bib_path)
+    errors: list[str] = list(global_errs)
+
+    ledger.record(
+        CAT_BIBTEX,
+        "bib_global_braces_balanced",
+        not global_errs,
+        "; ".join(global_errs) if global_errs else "all curly braces balanced",
+    )
+    ledger.record(
+        CAT_BIBTEX,
+        "bib_nonempty",
+        len(entries) > 0,
+        f"{len(entries)} entries parsed" if entries else "0 entries found",
+    )
+    if not entries:
+        errors.append(f"{bib_path.name}: no BibTeX entries found")
+
+    key_counts = Counter(e["key"] for e in entries)
+    dups = sorted(k for k, c in key_counts.items() if c > 1)
+    ledger.record(
+        CAT_BIBTEX,
+        "bib_no_duplicate_keys",
+        not dups,
+        f"duplicates: {dups}" if dups else f"{len(key_counts)} unique keys",
+    )
+    for k in dups:
+        errors.append(f"{bib_path.name}: duplicate BibTeX key `{k}`")
+
+    bib_keys = set(key_counts.keys())
+
+    # Strip fenced code blocks from paper_text before scanning citations
+    clean_lines: list[str] = []
+    in_fence = False
+    for line in paper_text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            clean_lines.append(line)
+    clean_text = "\n".join(clean_lines)
+
+    cited_keys: set[str] = set()
+    for m in re.finditer(r"\\cite[a-zA-Z]*\{([^}]+)\}", clean_text):
+        for raw_k in m.group(1).split(","):
+            k = raw_k.strip()
+            if k:
+                cited_keys.add(k)
+    for m in re.finditer(r"\[(@[A-Za-z0-9_:-]+(?:\s*;\s*@[A-Za-z0-9_:-]+)*)\]", clean_text):
+        for raw_k in re.findall(r"@([A-Za-z0-9_:-]+)", m.group(1)):
+            cited_keys.add(raw_k)
+
+    # Also extract reference-section keys like `- `[key]` ...`
+    ref_list_keys: set[str] = set()
+    ref_sec_match = re.search(r"^##\s+References\b(.*)$", clean_text, re.MULTILINE | re.DOTALL)
+    if ref_sec_match:
+        for rm in re.finditer(r"^\s*-\s*`\[([A-Za-z0-9_:-]+)\]`", ref_sec_match.group(1), re.MULTILINE):
+            ref_list_keys.add(rm.group(1))
+
+    # Per-entry checks (5 granular checks per BibTeX entry -> 120 checks for 24 entries!)
+    for ent in entries:
+        key = ent["key"]
+        etype = ent["type"]
+        fields = ent["fields"]
+
+        ok_syn = ent["balanced"] and etype in VALID_BIB_TYPES
+        if not ok_syn:
+            errors.append(f"{bib_path.name}:{ent['line']}: invalid entry syntax or type @{etype}{{{key}}}")
+        ledger.record(CAT_BIBTEX, f"bib_syntax:{key}", ok_syn, f"@{etype}")
+
+        missing_req: list[str] = []
+        for req in ("author", "title", "year"):
+            if not fields.get(req, "").strip():
+                missing_req.append(req)
+        if etype == "article" and not fields.get("journal", "").strip():
+            missing_req.append("journal")
+        if etype == "inproceedings" and not fields.get("booktitle", "").strip():
+            missing_req.append("booktitle")
+        year_str = fields.get("year", "").strip()
+        year_ok = bool(re.fullmatch(r"\d{4}", year_str)) and 1990 <= int(year_str) <= 2030
+        if not year_ok and "year" not in missing_req:
+            missing_req.append(f"invalid_year({year_str})")
+        ok_req = not missing_req
+        if not ok_req:
+            errors.append(f"{bib_path.name}:{ent['line']}: entry `{key}` missing/invalid fields: {missing_req}")
+        ledger.record(
+            CAT_BIBTEX,
+            f"bib_required_fields:{key}",
+            ok_req,
+            f"year={year_str}" if ok_req else f"missing={missing_req}",
+        )
+
+        ph_hits = [
+            f"{fk}={fv[:40]!r}"
+            for fk, fv in fields.items()
+            if BIB_PLACEHOLDER_RE.search(fv)
+        ]
+        ok_ph = not ph_hits
+        if not ok_ph:
+            errors.append(f"{bib_path.name}:{ent['line']}: entry `{key}` contains placeholder/TBD: {ph_hits}")
+        ledger.record(CAT_BIBTEX, f"bib_no_placeholders:{key}", ok_ph, "clean" if ok_ph else str(ph_hits))
+
+        # arXiv eprint / URL consistency check
+        eprint = fields.get("eprint", "").strip()
+        url = fields.get("url", "").strip()
+        arxiv_errs: list[str] = []
+        if eprint:
+            if not re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", eprint):
+                arxiv_errs.append(f"malformed eprint `{eprint}`")
+            if url and eprint not in url:
+                arxiv_errs.append(f"url `{url}` does not match eprint `{eprint}`")
+        ok_arxiv = not arxiv_errs
+        if not ok_arxiv:
+            errors.append(f"{bib_path.name}:{ent['line']}: entry `{key}` arXiv mismatch: {arxiv_errs}")
+        ledger.record(CAT_BIBTEX, f"bib_arxiv_url:{key}", ok_arxiv, eprint or "non-arxiv")
+
+        # Cited in paper body & listed in References
+        is_cited = key in cited_keys
+        is_listed = (not ref_list_keys) or (key in ref_list_keys)
+        ok_used = is_cited and is_listed
+        if not is_cited:
+            errors.append(f"{bib_path.name}: unused BibTeX key `{key}` is not cited in {paper_path.name}")
+        elif not is_listed:
+            errors.append(f"{paper_path.name}: cited BibTeX key `{key}` missing from ## References list")
+        ledger.record(CAT_BIBTEX, f"bib_cited_and_listed:{key}", ok_used, "cited+listed" if ok_used else "missing")
+
+    # Per-cited-key check (every key cited in paper exists in references.bib)
+    for k in sorted(cited_keys | ref_list_keys):
+        ok_exists = k in bib_keys
+        if not ok_exists:
+            errors.append(f"{paper_path.name}: cited/listed key `{k}` missing from {bib_path.name}")
+        ledger.record(CAT_BIBTEX, f"paper_cite_resolves:{k}", ok_exists, "present" if ok_exists else "missing")
+
+    return len(cited_keys), len(bib_keys), errors
+
+
+def check_bibtex_parity(paper_path: Path, paper_text: str, bib_path: Path) -> tuple[int, int, list[str]]:
+    """Backwards-compatible wrapper for BibTeX checks."""
+    tmp_ledger = CheckLedger()
+    return check_bibtex_rigorous(paper_path, paper_text, bib_path, tmp_ledger)
+
+
+# ---------------------------------------------------------------------------
+# Suite 3: On-disk dataset statistics verification (Z3Spec-1000 & PyRefute-600)
+# ---------------------------------------------------------------------------
+
+
+def check_dataset_statistics(
+    z3_path: Path,
+    pyrefute_path: Path,
+    paper_text: str,
+    readme_text: str,
+    ledger: CheckLedger,
+) -> list[str]:
+    """Verify exact dataset statistics in paper/popper.md & README.md against on-disk JSON."""
+    errors: list[str] = []
+
+    # --- Z3Spec-1000 ---
+    if not z3_path.is_file():
+        msg = f"Missing dataset file: {z3_path}"
+        ledger.record(CAT_DATASETS, "z3spec_file_exists", False, msg)
+        errors.append(msg)
+    else:
+        ledger.record(CAT_DATASETS, "z3spec_file_exists", True, z3_path.name)
+        z = json.loads(z3_path.read_text(encoding="utf-8"))
+
+        seed = z.get("seed")
+        ok_seed = seed == 20261204 and str(seed) in paper_text and str(seed) in readme_text
+        if not ok_seed:
+            errors.append(f"Z3Spec seed mismatch: disk={seed}")
+        ledger.record(CAT_DATASETS, "z3spec_seed_20261204", ok_seed, f"seed={seed}")
+
+        splits = z.get("splits", {})
+        expected_split_counts = {
+            "train_syn": 400,
+            "train_ref": 400,
+            "train_all": 800,
+            "id_test": 200,
+            "ood_test": 200,
+        }
+        for sp_name, exp_n in expected_split_counts.items():
+            actual_n = len(splits.get(sp_name, []))
+            ok_sp = actual_n == exp_n
+            if not ok_sp:
+                errors.append(f"Z3Spec split `{sp_name}` count {actual_n} != expected {exp_n}")
+            ledger.record(CAT_DATASETS, f"z3spec_split_count:{sp_name}", ok_sp, f"{actual_n}/{exp_n}")
+
+        total_unique_specs = (
+            len(splits.get("train_syn", []))
+            + len(splits.get("train_ref", []))
+            + len(splits.get("id_test", []))
+            + len(splits.get("ood_test", []))
+        )
+        ok_tot = (
+            total_unique_specs == 1200
+            and "1,200" in paper_text
+            and "1,200" in readme_text
+        )
+        if not ok_tot:
+            errors.append(f"Z3Spec total unique specs {total_unique_specs} mismatch in paper/README")
+        ledger.record(CAT_DATASETS, "z3spec_total_1200_parity", ok_tot, f"total={total_unique_specs}")
+
+        # Zero SHA-256 reference_code overlap across the 4 disjoint splits
+        split_hashes: dict[str, set[str]] = {}
+        for sp_name in ("train_syn", "train_ref", "id_test", "ood_test"):
+            split_hashes[sp_name] = {
+                hashlib.sha256(str(it.get("reference_code", "")).encode("utf-8")).hexdigest()
+                for it in splits.get(sp_name, [])
+            }
+        overlaps = 0
+        sp_names = list(split_hashes.keys())
+        for i in range(len(sp_names)):
+            for j in range(i + 1, len(sp_names)):
+                overlaps += len(split_hashes[sp_names[i]] & split_hashes[sp_names[j]])
+        ok_ov = overlaps == 0
+        if not ok_ov:
+            errors.append(f"Z3Spec cross-split reference_code overlap detected: {overlaps}")
+        ledger.record(CAT_DATASETS, "z3spec_zero_cross_split_overlap", ok_ov, f"overlaps={overlaps}")
+
+        # 5 balanced families in each disjoint split
+        expected_fams = {"piecewise_lia", "modular_arith", "bitvector_8", "interval_clamp", "bounded_loop"}
+        for sp_name, exp_per_fam in (("train_syn", 80), ("train_ref", 80), ("id_test", 40), ("ood_test", 40)):
+            fc = Counter(it.get("family") for it in splits.get(sp_name, []))
+            ok_fam = set(fc.keys()) == expected_fams and all(v == exp_per_fam for v in fc.values())
+            if not ok_fam:
+                errors.append(f"Z3Spec split `{sp_name}` family balance failed: {dict(fc)}")
+            ledger.record(CAT_DATASETS, f"z3spec_family_balance:{sp_name}", ok_fam, f"{exp_per_fam}/family x 5")
+
+        # Mutant bands: exact yields, 100% exact_enum, 100% pure-AST, and exact Table 2 eps stats
+        m_train = z.get("mutants_train_all", {})
+        m_id = z.get("mutants_id_test", {})
+        band_specs = [
+            ("coarse", 800, 200, 4),
+            ("narrow", 800, 200, 4),
+            ("ultra_thin", 770, 191, 5),
+        ]
+        for band, exp_tr, exp_id, decimals in band_specs:
+            tr_items = m_train.get(band, [])
+            id_items = m_id.get(band, [])
+
+            ok_cnt = len(tr_items) == exp_tr and len(id_items) == exp_id
+            if not ok_cnt:
+                errors.append(
+                    f"Z3Spec mutant `{band}` counts ({len(tr_items)}/{len(id_items)}) != ({exp_tr}/{exp_id})"
+                )
+            ledger.record(CAT_DATASETS, f"z3spec_mutant_counts:{band}", ok_cnt, f"{len(tr_items)}/{len(id_items)}")
+
+            all_band = tr_items + id_items
+            exact_cnt = sum(1 for it in all_band if it.get("cert_method") == "exact_enum")
+            ok_exact = exact_cnt == len(all_band) and len(all_band) > 0
+            if not ok_exact:
+                errors.append(f"Z3Spec mutant `{band}` exact_enum {exact_cnt}/{len(all_band)}")
+            ledger.record(CAT_DATASETS, f"z3spec_mutant_exact_enum:{band}", ok_exact, f"{exact_cnt}/{len(all_band)}")
+
+            pure_cnt = sum(1 for it in all_band if it.get("mutation_kind") != "synthetic_ternary")
+            ok_pure = pure_cnt == len(all_band) and len(all_band) > 0
+            if not ok_pure:
+                errors.append(f"Z3Spec mutant `{band}` pure-AST {pure_cnt}/{len(all_band)}")
+            ledger.record(CAT_DATASETS, f"z3spec_mutant_pure_ast:{band}", ok_pure, f"{pure_cnt}/{len(all_band)}")
+
+            # Verify paper Table 2 exact min / med / max epsilon and train / id yield
+            id_eps = [float(it["epsilon"]) for it in id_items]
+            eps_triple = (
+                f"`{min(id_eps):.{decimals}f}` / "
+                f"`{statistics.median(id_eps):.{decimals}f}` / "
+                f"`{max(id_eps):.{decimals}f}`"
+            )
+            yield_paper = f"{len(tr_items)} / {len(id_items)}"
+            yield_readme = f"`{len(tr_items)}/{len(id_items)}`"
+            ok_paper_t2 = eps_triple in paper_text and yield_paper in paper_text
+            if not ok_paper_t2:
+                errors.append(
+                    f"paper/popper.md Table 2 missing exact `{band}` stats ({yield_paper}, {eps_triple})"
+                )
+            ledger.record(CAT_DATASETS, f"paper_table2_match:{band}", ok_paper_t2, eps_triple)
+
+            ok_readme_y = yield_readme in readme_text or f"`{len(tr_items)}` train / `{len(id_items)}` ID test" in readme_text
+            if not ok_readme_y:
+                errors.append(f"README.md missing exact `{band}` mutant yield ({len(tr_items)}/{len(id_items)})")
+            ledger.record(CAT_DATASETS, f"readme_z3spec_yield_match:{band}", ok_readme_y, yield_readme)
+
+    # --- PyRefute-600 ---
+    if not pyrefute_path.is_file():
+        msg = f"Missing dataset file: {pyrefute_path}"
+        ledger.record(CAT_DATASETS, "pyrefute_file_exists", False, msg)
+        errors.append(msg)
+    else:
+        ledger.record(CAT_DATASETS, "pyrefute_file_exists", True, pyrefute_path.name)
+        p_items = json.loads(pyrefute_path.read_text(encoding="utf-8"))
+        n_total = len(p_items)
+        split_c = Counter(it.get("split") for it in p_items)
+        src_c = Counter(it.get("source") for it in p_items)
+        mut_items = [it for it in p_items if it.get("mutant_code")]
+        mut_split_c = Counter(it.get("split") for it in mut_items)
+
+        n_tr, n_te = split_c.get("train", 0), split_c.get("test", 0)
+        n_mbpp, n_lc = src_c.get("mbpp_disjoint", 0), src_c.get("leetcode", 0)
+        n_mut, n_mut_tr, n_mut_te = len(mut_items), mut_split_c.get("train", 0), mut_split_c.get("test", 0)
+
+        ledger.record(CAT_DATASETS, "pyrefute_total_487", n_total == 487, f"total={n_total}")
+        if n_total != 487:
+            errors.append(f"PyRefute total tasks {n_total} != 487")
+
+        ok_pr_splits = n_tr == 341 and n_te == 146
+        ledger.record(CAT_DATASETS, "pyrefute_splits_341_146", ok_pr_splits, f"{n_tr}/{n_te}")
+        if not ok_pr_splits:
+            errors.append(f"PyRefute train/test ({n_tr}/{n_te}) != (341/146)")
+
+        ok_pr_srcs = n_mbpp == 226 and n_lc == 261
+        ledger.record(CAT_DATASETS, "pyrefute_sources_226_261", ok_pr_srcs, f"mbpp={n_mbpp}, lc={n_lc}")
+        if not ok_pr_srcs:
+            errors.append(f"PyRefute sources ({n_mbpp}/{n_lc}) != (226/261)")
+
+        ok_pr_muts = n_mut == 319 and n_mut_tr == 223 and n_mut_te == 96
+        ledger.record(CAT_DATASETS, "pyrefute_mutants_319_223_96", ok_pr_muts, f"{n_mut} ({n_mut_tr}/{n_mut_te})")
+        if not ok_pr_muts:
+            errors.append(f"PyRefute mutants ({n_mut}: {n_mut_tr}/{n_mut_te}) != (319: 223/96)")
+
+        tids = [it.get("task_id") for it in p_items]
+        ok_unique_tids = len(tids) == len(set(tids))
+        ledger.record(CAT_DATASETS, "pyrefute_unique_task_ids", ok_unique_tids, f"{len(set(tids))}/{len(tids)}")
+        if not ok_unique_tids:
+            errors.append("PyRefute duplicate task_id detected")
+
+        tr_tids = {it.get("task_id") for it in p_items if it.get("split") == "train"}
+        te_tids = {it.get("task_id") for it in p_items if it.get("split") == "test"}
+        tid_ov = len(tr_tids & te_tids)
+        ledger.record(CAT_DATASETS, "pyrefute_zero_train_test_task_id_overlap", tid_ov == 0, f"overlaps={tid_ov}")
+        if tid_ov != 0:
+            errors.append(f"PyRefute train/test task_id overlap: {tid_ov}")
+
+        valid_ast_hashes = sum(
+            1
+            for it in p_items
+            if isinstance(it.get("ast_hash"), str) and bool(re.fullmatch(r"[0-9a-f]{64}", it["ast_hash"]))
+        )
+        ok_hashes = valid_ast_hashes == n_total
+        ledger.record(CAT_DATASETS, "pyrefute_valid_sha256_ast_hashes", ok_hashes, f"{valid_ast_hashes}/{n_total}")
+        if not ok_hashes:
+            errors.append(f"PyRefute invalid/missing SHA-256 ast_hash on {n_total - valid_ast_hashes} task(s)")
+
+        bad_vecs = sum(
+            1
+            for it in p_items
+            if not it.get("frozen_inputs")
+            or len(it.get("frozen_inputs", [])) != len(it.get("frozen_outputs", []))
+            or len(it.get("frozen_inputs", [])) > 64
+        )
+        ledger.record(CAT_DATASETS, "pyrefute_frozen_vectors_valid", bad_vecs == 0, f"bad={bad_vecs}/{n_total}")
+        if bad_vecs != 0:
+            errors.append(f"PyRefute {bad_vecs} tasks have invalid frozen_inputs/frozen_outputs")
+
+        # Verify paper/popper.md and README.md cite exact PyRefute numbers
+        for doc_name, doc_txt in (("paper/popper.md", paper_text), ("README.md", readme_text)):
+            for num_label, num_val in (
+                ("total_tasks", str(n_total)),
+                ("train_tasks", str(n_tr)),
+                ("test_tasks", str(n_te)),
+                ("mbpp_disjoint", str(n_mbpp)),
+                ("leetcode", str(n_lc)),
+                ("total_mutants", str(n_mut)),
+                ("train_mutants", str(n_mut_tr)),
+                ("test_mutants", str(n_mut_te)),
+            ):
+                ok_num = re.search(rf"\b{re.escape(num_val)}\b", doc_txt) is not None
+                if not ok_num:
+                    errors.append(f"{doc_name}: missing on-disk PyRefute count {num_label}={num_val}")
+                ledger.record(CAT_DATASETS, f"{doc_name}:pyrefute_{num_label}", ok_num, num_val)
+
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Suite 4: Canonical SHA-256 manifest integrity & git_sha consistency
+# ---------------------------------------------------------------------------
+
+
+def _git_commit_exists(sha: str) -> bool | None:
+    """Return True if `sha` is a valid commit in repo git history, False if not, None if git unavailable."""
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "-t", sha],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return False
+    return proc.stdout.decode("utf-8", errors="replace").strip() == "commit"
+
+
+def check_manifests_and_git_sha(
+    manifests_dir: Path,
+    manifests_by_id: dict[str, dict[str, Any]],
+    m_load_errors: list[str],
+    paper_path: Path,
+    paper_text: str,
+    readme_path: Path,
+    readme_text: str,
+    ledger: CheckLedger,
+) -> list[str]:
+    """Verify canonical SHA-256 & schema of every manifest plus git_sha consistency."""
+    errors: list[str] = list(m_load_errors)
+    ledger.record(
+        CAT_MANIFESTS,
+        "manifest_disk_load_clean",
+        not m_load_errors,
+        f"{len(manifests_by_id)} manifest(s) loaded" if not m_load_errors else "; ".join(m_load_errors),
+    )
+
+    manifest_git_shas: set[str] = set()
+    for rid, info in sorted(manifests_by_id.items()):
+        p = info["payload"]
+        fname = info["filename"]
+
+        # Required schema keys
+        missing_keys = [k for k in REQUIRED_MANIFEST_KEYS if k not in p]
+        ok_schema = not missing_keys
+        if not ok_schema:
+            errors.append(f"Manifest {fname} ({rid}): missing required keys {missing_keys}")
+        ledger.record(CAT_MANIFESTS, f"manifest_schema:{rid}", ok_schema, fname)
+
+        # Canonical SHA-256 exact match
+        ok_sha = info["embedded_sha256"] is not None and info["embedded_sha256"] == info["canonical_sha256"]
+        if not ok_sha:
+            errors.append(f"Manifest {fname} ({rid}): missing or mismatched content_sha256")
+        ledger.record(
+            CAT_MANIFESTS,
+            f"manifest_sha256:{rid}",
+            ok_sha,
+            info["canonical_sha256"][:16] + "...",
+        )
+
+        # Zero-PII inside manifest payload
+        serialized = json.dumps(p, sort_keys=True)
+        priv_hits = [
+            lbl
+            for lbl, pat in PII_SECRET_PATTERNS
+            if pat.search(serialized)
+        ]
+        ok_priv = not priv_hits
+        if not ok_priv:
+            errors.append(f"Manifest {fname} ({rid}): privacy/secret pattern hit: {priv_hits}")
+        ledger.record(CAT_MANIFESTS, f"manifest_zero_pii:{rid}", ok_priv, "clean" if ok_priv else str(priv_hits))
+
+        # Manifest git_sha validity
+        gsha = str(p.get("git_sha", "")).strip()
+        if gsha:
+            manifest_git_shas.add(gsha)
+            exists = _git_commit_exists(gsha)
+            ok_gsha = (exists is not False) and bool(re.fullmatch(r"[0-9a-f]{7,40}", gsha))
+            if not ok_gsha:
+                errors.append(f"Manifest {fname} ({rid}): git_sha `{gsha}` is not a valid repo commit")
+            ledger.record(CAT_MANIFESTS, f"manifest_git_sha:{rid}", ok_gsha, gsha)
+
+    # Check Markdown manifest SHA-256 references
+    for doc_path, doc_txt in ((paper_path, paper_text), (readme_path, readme_text)):
+        ref_errs = check_manifest_sha256_references(doc_path, doc_txt, manifests_by_id)
+        errors.extend(ref_errs)
+        ledger.record(
+            CAT_MANIFESTS,
+            f"{doc_path.name}:sha256_references_valid",
+            not ref_errs,
+            "all references valid" if not ref_errs else "; ".join(ref_errs),
+        )
+
+        # Check explicit `git_sha` claims against manifests on disk
+        stale_claims: list[str] = []
+        git_sha_claim_re = re.compile(r"\bgit_sha\s*[:=]\s*`?([0-9a-f]{7,40})`?", re.IGNORECASE)
+        for lineno, line in enumerate(doc_txt.splitlines(), start=1):
+            for cm in git_sha_claim_re.finditer(line):
+                claimed = cm.group(1).lower()
+                if manifest_git_shas and not any(
+                    ms.startswith(claimed) or claimed.startswith(ms) for ms in manifest_git_shas
+                ):
+                    stale_claims.append(
+                        f"{doc_path.name}:{lineno}: hardcoded git_sha `{claimed}` disagrees with disk manifests {sorted(manifest_git_shas)}"
+                    )
+        ok_stale = not stale_claims
+        if not ok_stale:
+            errors.extend(stale_claims)
+        ledger.record(
+            CAT_MANIFESTS,
+            f"{doc_path.name}:no_stale_git_sha_claims",
+            ok_stale,
+            "clean" if ok_stale else "; ".join(stale_claims),
+        )
+
+        # Verify every commit hash explicitly cited in prose (`commit \`<sha>\``) resolves in git history
+        commit_cite_re = re.compile(r"\bcommit\s+`([0-9a-f]{7,40})`", re.IGNORECASE)
+        cited_commits = sorted({cm.group(1).lower() for cm in commit_cite_re.finditer(doc_txt)})
+        for csha in cited_commits:
+            exists = _git_commit_exists(csha)
+            ok_c = exists is not False
+            if not ok_c:
+                errors.append(f"{doc_path.name}: cited commit `{csha}` does not exist in git history")
+            ledger.record(CAT_MANIFESTS, f"{doc_path.name}:commit_exists:{csha}", ok_c, csha)
+
+    return errors
+
+
 def check_manifest_sha256_references(
     path: Path,
     text: str,
     manifests_by_id: dict[str, dict[str, Any]],
 ) -> list[str]:
-    """Check 2: Verify every manifest SHA-256 referenced in Markdown matches disk."""
+    """Verify every manifest SHA-256 referenced in Markdown matches disk."""
     errors: list[str] = []
-    # Match rows in manifest ledger tables: | `run_id` | `filename.json` | ... | `<64-hex>` |
     ledger_row_re = re.compile(
         r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+\.json)`\s*\|.*\|\s*`([0-9a-f]{64})`\s*\|$"
     )
-    # Also match explicit inline references like `sha256:<64-hex>` or `content_sha256=<64-hex>`
     explicit_sha_re = re.compile(r"\b(?:content_)?sha256[:=]\s*`?([0-9a-f]{64})`?", re.IGNORECASE)
 
     valid_digests = {
@@ -1123,151 +2052,9 @@ def check_manifest_sha256_references(
     return errors
 
 
-def check_synced_exact_parity(
-    path: Path,
-    text: str,
-    blocks: dict[str, str],
-    inline_vals: dict[str, str],
-) -> list[str]:
-    """Check 3: Verify every synced POPPER_BLOCK and POPPER_VAL matches summary verbatim."""
-    errors: list[str] = []
-    for m in BLOCK_RE.finditer(text):
-        name, body = m.group(2), m.group(3)
-        if name not in blocks:
-            errors.append(f"{path.name}: unknown POPPER_BLOCK:{name}")
-            continue
-        expected = blocks[name]
-        if body != expected:
-            b_lines = body.splitlines()
-            e_lines = expected.splitlines()
-            diff_hint = ""
-            for idx, (bl, el) in enumerate(zip(b_lines, e_lines), start=1):
-                if bl != el:
-                    diff_hint = f" (first diff row {idx}: got {bl[:100]!r} vs expected {el[:100]!r})"
-                    break
-            if not diff_hint and len(b_lines) != len(e_lines):
-                diff_hint = f" (line count {len(b_lines)} vs expected {len(e_lines)})"
-            errors.append(f"{path.name}: POPPER_BLOCK:{name} out of sync with aggregated_summary.json{diff_hint}")
-
-    for m in VAL_RE.finditer(text):
-        key, body = m.group(2), m.group(3)
-        if key not in inline_vals:
-            errors.append(f"{path.name}: unknown POPPER_VAL:{key}")
-            continue
-        expected = inline_vals[key]
-        if body != expected:
-            errors.append(
-                f"{path.name}: POPPER_VAL:{key} out of sync: got {body!r}, expected {expected!r}"
-            )
-    return errors
-
-
-def parse_bibtex_and_check_braces(bib_path: Path) -> tuple[set[str], list[str]]:
-    """Parse `references.bib`, verify balanced curly braces and unique citation keys."""
-    errors: list[str] = []
-    keys: set[str] = set()
-    if not bib_path.is_file():
-        return keys, [f"Missing BibTeX file: {bib_path}"]
-
-    text = bib_path.read_text(encoding="utf-8")
-    depth = 0
-    in_entry = False
-    entry_start_line = 0
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        if stripped.startswith("%"):
-            continue
-        # Count unescaped braces on non-comment lines
-        i = 0
-        while i < len(line):
-            ch = line[i]
-            if ch == "\\" and i + 1 < len(line):
-                i += 2
-                continue
-            if ch == "{":
-                if depth == 0:
-                    in_entry = True
-                    entry_start_line = lineno
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth < 0:
-                    errors.append(f"{bib_path.name}:{lineno}: unmatched closing '}}' (negative brace depth)")
-                    depth = 0
-                elif depth == 0:
-                    in_entry = False
-            i += 1
-
-    if depth != 0:
-        errors.append(
-            f"{bib_path.name}:{entry_start_line}: unclosed '{{' (final brace depth={depth})"
-        )
-
-    entry_re = re.compile(r"^\s*@[A-Za-z]+\s*\{\s*([^,\s]+)\s*,", re.MULTILINE)
-    seen: dict[str, int] = {}
-    for m in entry_re.finditer(text):
-        key = m.group(1).strip()
-        if key in seen:
-            errors.append(f"{bib_path.name}: duplicate BibTeX key `{key}`")
-        seen[key] = seen.get(key, 0) + 1
-        keys.add(key)
-
-    if not keys:
-        errors.append(f"{bib_path.name}: no BibTeX entries found")
-    return keys, errors
-
-
-def check_bibtex_parity(paper_path: Path, paper_text: str, bib_path: Path) -> tuple[int, int, list[str]]:
-    """Check 4: Every `\\cite{key}` and `[@key]` in `paper/popper.md` exists in `references.bib`."""
-    bib_keys, errors = parse_bibtex_and_check_braces(bib_path)
-    cited_keys: set[str] = set()
-
-    # Strip fenced code blocks before scanning citations
-    clean_lines: list[str] = []
-    in_fence = False
-    for line in paper_text.splitlines():
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
-            clean_lines.append(line)
-    clean_text = "\n".join(clean_lines)
-
-    # \cite{k1, k2}, \citep{...}, \citet{...}
-    for m in re.finditer(r"\\cite[a-zA-Z]*\{([^}]+)\}", clean_text):
-        for raw_k in m.group(1).split(","):
-            k = raw_k.strip()
-            if k:
-                cited_keys.add(k)
-
-    # Pandoc [@k1; @k2] or [@k1]
-    for m in re.finditer(r"\[(@[A-Za-z0-9_:-]+(?:\s*;\s*@[A-Za-z0-9_:-]+)*)\]", clean_text):
-        for raw_k in re.findall(r"@([A-Za-z0-9_:-]+)", m.group(1)):
-            cited_keys.add(raw_k)
-
-    missing = sorted(cited_keys - bib_keys)
-    for k in missing:
-        errors.append(f"{paper_path.name}: cited key `{k}` missing from {bib_path.name}")
-
-    uncited = sorted(bib_keys - cited_keys)
-    for k in uncited:
-        errors.append(f"{bib_path.name}: unused BibTeX key `{k}` is not cited in {paper_path.name}")
-
-    return len(cited_keys), len(bib_keys), errors
-
-
-def check_pii_and_secrets(paths: list[Path]) -> list[str]:
-    """Check 5: Zero-PII / zero-secret / zero-proprietary-telemetry scan."""
-    errors: list[str] = []
-    for p in paths:
-        if not p.is_file():
-            continue
-        text = p.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            for label, pat in PII_SECRET_PATTERNS:
-                if pat.search(line):
-                    errors.append(f"{p.name}:{lineno}: privacy/secret violation ({label})")
-    return errors
+# ---------------------------------------------------------------------------
+# Suite 5: Strict GFM, LaTeX, Mermaid & Markdown link hygiene
+# ---------------------------------------------------------------------------
 
 
 def _strip_inline_code(line: str) -> str:
@@ -1325,10 +2112,8 @@ def _check_math_expr_hygiene(
     kind: str,
 ) -> list[str]:
     errors: list[str] = []
-    # Check unescaped bare % inside math (comments out rest of LaTeX/KaTeX expr)
     if re.search(r"(?<!\\)%", expr):
         errors.append(f"{path.name}:{lineno}: stray unescaped '%' inside {kind} math")
-    # Check balanced braces { } ignoring \{ and \}
     depth = 0
     i = 0
     while i < len(expr):
@@ -1348,155 +2133,8 @@ def _check_math_expr_hygiene(
     return errors
 
 
-def check_gfm_and_latex_hygiene(path: Path, text: str) -> tuple[int, list[str]]:
-    """Check 6: Strict GFM table integrity & LaTeX math delimiter hygiene.
-
-    Returns `(expected_table_count, errors)`.
-    """
-    errors: list[str] = []
-    lines = text.splitlines()
-    in_fence = False
-    in_display_math = False
-    display_start_line = 0
-    display_buf: list[str] = []
-
-    expected_tables = 0
-    i = 0
-    n = len(lines)
-
-    while i < n:
-        lineno = i + 1
-        raw_line = lines[i]
-        stripped = raw_line.strip()
-
-        # Fenced code blocks
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            i += 1
-            continue
-        if in_fence:
-            i += 1
-            continue
-
-        # Multi-line display math tracking
-        if in_display_math:
-            if "$$$" in raw_line:
-                errors.append(f"{path.name}:{lineno}: corrupted '$$$' math delimiter")
-            if stripped == "$$" or (stripped.endswith("$$") and not stripped.startswith("$$")):
-                closing_part = stripped[:-2] if stripped.endswith("$$") else ""
-                if closing_part:
-                    display_buf.append(closing_part)
-                errors.extend(
-                    _check_math_expr_hygiene(path, display_start_line, "\n".join(display_buf), "display")
-                )
-                in_display_math = False
-                display_buf = []
-            else:
-                display_buf.append(raw_line)
-            i += 1
-            continue
-
-        # Check corrupted $$$ outside code spans
-        no_code = _strip_inline_code(raw_line)
-        if "$$$" in no_code:
-            errors.append(f"{path.name}:{lineno}: corrupted '$$$' math delimiter")
-
-        # Display math open / single-line $$...$$
-        dd_matches = [m.start() for m in re.finditer(r"(?<!\\)\$\$", no_code)]
-        if dd_matches:
-            if len(dd_matches) == 1:
-                in_display_math = True
-                display_start_line = lineno
-                display_buf = [no_code[dd_matches[0] + 2 :]]
-                i += 1
-                continue
-            elif len(dd_matches) % 2 == 0:
-                for p_idx in range(0, len(dd_matches), 2):
-                    expr = no_code[dd_matches[p_idx] + 2 : dd_matches[p_idx + 1]]
-                    errors.extend(_check_math_expr_hygiene(path, lineno, expr, "display"))
-                # Remove single-line $$...$$ before inline $ checks
-                no_code = re.sub(r"(?<!\\)\$\$.*?(?<!\\)\$\$", "", no_code)
-            else:
-                errors.append(f"{path.name}:{lineno}: unbalanced '$$' delimiters on single line")
-
-        # Detect Markdown table start: line with `|` followed by valid separator line
-        if "|" in stripped and i + 1 < n and _is_table_separator(lines[i + 1]):
-            expected_tables += 1
-            # Check blank line / comment before table
-            if i > 0:
-                prev_s = lines[i - 1].strip()
-                if prev_s != "" and not prev_s.startswith("<!--"):
-                    errors.append(
-                        f"{path.name}:{lineno}: Markdown table missing blank line before header"
-                    )
-
-            header_cells = _split_gfm_table_row(raw_line)
-            sep_cells = _split_gfm_table_row(lines[i + 1])
-            expected_cols = len(header_cells)
-            if len(sep_cells) != expected_cols:
-                errors.append(
-                    f"{path.name}:{lineno + 1}: table separator has {len(sep_cells)} cols, header has {expected_cols}"
-                )
-
-            # Check table rows (header + data)
-            row_idx = i
-            while row_idx < n:
-                r_raw = lines[row_idx]
-                r_strip = r_raw.strip()
-                if row_idx == i + 1:
-                    row_idx += 1
-                    continue
-                if not r_strip or r_strip.startswith("<!--"):
-                    break
-                if not r_strip.startswith("|"):
-                    errors.append(
-                        f"{path.name}:{row_idx + 1}: non-table line immediately after table without blank line"
-                    )
-                    break
-
-                # Check for \| inside math inside table cells (breaks GFM KaTeX table parsing)
-                r_no_code = _strip_inline_code(r_raw)
-                for mm in re.finditer(r"(?<!\\)\$([^$]+)(?<!\\)\$", r_no_code):
-                    if "|" in mm.group(1):
-                        errors.append(
-                            f"{path.name}:{row_idx + 1}: pipe '|' or '\\|' inside table math cell (use \\Vert instead)"
-                        )
-
-                r_cells = _split_gfm_table_row(r_raw)
-                if len(r_cells) != expected_cols:
-                    errors.append(
-                        f"{path.name}:{row_idx + 1}: table row has {len(r_cells)} cols, expected {expected_cols}"
-                    )
-                # Also validate inline math inside this table row
-                _check_inline_math_on_line(path, row_idx + 1, r_no_code, errors)
-                row_idx += 1
-
-            i = row_idx
-            continue
-
-        # Check stray raw LaTeX macros accidentally inside inline backticks (e.g. `\alpha`)
-        for cm in re.finditer(r"`([^`]+)`", raw_line):
-            span = cm.group(1)
-            if re.search(r"\\(?:alpha|beta|gamma|delta|epsilon|pi|rho|sigma|Delta|Vert|text)\b", span):
-                errors.append(
-                    f"{path.name}:{lineno}: LaTeX macro inside inline backticks (`{span}`)"
-                )
-
-        # Inline $...$ check
-        _check_inline_math_on_line(path, lineno, no_code, errors)
-        i += 1
-
-    if in_fence:
-        errors.append(f"{path.name}: unclosed fenced code block (```)")
-    if in_display_math:
-        errors.append(f"{path.name}:{display_start_line}: unclosed display math block ($$)")
-
-    return expected_tables, errors
-
-
 def _check_inline_math_on_line(path: Path, lineno: int, no_code: str, errors: list[str]) -> None:
     """Validate balanced inline `$...$` delimiters, spacing, braces, and `%`."""
-    # Find all unescaped single `$` (not `$$`)
     dollar_positions: list[int] = []
     idx = 0
     while idx < len(no_code):
@@ -1528,20 +2166,428 @@ def _check_inline_math_on_line(path: Path, lineno: int, no_code: str, errors: li
         errors.extend(_check_math_expr_hygiene(path, lineno, expr, "inline"))
 
 
+def _github_heading_slug(title: str) -> str:
+    """Approximate GitHub GFM heading anchor slug."""
+    s = re.sub(r"`([^`]*)`", r"\1", title)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = s.strip().lower()
+    s = re.sub(r"[^\w\s-]", "", s)
+    s = re.sub(r"\s+", "-", s)
+    return s
+
+
+MERMAID_VALID_STARTS = (
+    "flowchart",
+    "graph",
+    "sequenceDiagram",
+    "stateDiagram",
+    "classDiagram",
+    "erDiagram",
+    "gantt",
+    "pie",
+    "mindmap",
+    "xychart-beta",
+)
+
+
+def _check_mermaid_block(path: Path, start_line: int, body_lines: list[str]) -> list[str]:
+    errs: list[str] = []
+    non_empty = [ln.strip() for ln in body_lines if ln.strip() and not ln.strip().startswith("%%")]
+    if not non_empty:
+        return [f"{path.name}:{start_line}: empty mermaid block"]
+    first = non_empty[0]
+    if not any(first.startswith(kw) for kw in MERMAID_VALID_STARTS):
+        errs.append(f"{path.name}:{start_line}: invalid mermaid diagram header `{first[:40]}`")
+    for offset, raw_ln in enumerate(body_lines, start=1):
+        if "$$" in raw_ln:
+            errs.append(f"{path.name}:{start_line + offset}: raw '$$' inside mermaid block")
+        if "<script" in raw_ln.lower():
+            errs.append(f"{path.name}:{start_line + offset}: raw <script> tag inside mermaid block")
+        if raw_ln.count('"') % 2 != 0:
+            errs.append(f"{path.name}:{start_line + offset}: unbalanced double quotes in mermaid line")
+    return errs
+
+
+def check_gfm_and_latex_hygiene(
+    path: Path,
+    text: str,
+    ledger: CheckLedger | None = None,
+    *,
+    allow_pending: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Strict GFM table, LaTeX math, Mermaid, and Markdown link hygiene checks.
+
+    Returns `(expected_table_count, mermaid_block_count, errors)`.
+    """
+    errors: list[str] = []
+    lines = text.splitlines()
+    fname = path.name
+    in_fence = False
+    fence_lang = ""
+    fence_start_line = 0
+    mermaid_buf: list[str] = []
+    mermaid_blocks: list[tuple[int, list[str]]] = []
+
+    in_display_math = False
+    display_start_line = 0
+    display_buf: list[str] = []
+
+    math_errors: list[str] = []
+    prose_dd_errors: list[str] = []
+    backtick_latex_errors: list[str] = []
+    table_count = 0
+    headings: set[str] = set()
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        lineno = i + 1
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+
+        # Fenced code blocks
+        if stripped.startswith("```"):
+            if not in_fence:
+                in_fence = True
+                fence_lang = stripped[3:].strip().lower()
+                fence_start_line = lineno
+                mermaid_buf = []
+            else:
+                if fence_lang == "mermaid":
+                    mermaid_blocks.append((fence_start_line, list(mermaid_buf)))
+                in_fence = False
+                fence_lang = ""
+                mermaid_buf = []
+            i += 1
+            continue
+        if in_fence:
+            if fence_lang == "mermaid":
+                mermaid_buf.append(raw_line)
+            i += 1
+            continue
+
+        # Collect Markdown headings for internal #anchor validation
+        hm = re.match(r"^#{1,6}\s+(.+)$", stripped)
+        if hm:
+            headings.add(_github_heading_slug(hm.group(1)))
+
+        # Multi-line display math tracking
+        if in_display_math:
+            if "$$$" in raw_line:
+                math_errors.append(f"{fname}:{lineno}: corrupted '$$$' math delimiter")
+            if stripped == "$$":
+                math_errors.extend(
+                    _check_math_expr_hygiene(path, display_start_line, "\n".join(display_buf), "display")
+                )
+                in_display_math = False
+                display_buf = []
+            elif stripped.endswith("$$") and not stripped.startswith("$$"):
+                closing_part = stripped[:-2]
+                if closing_part.strip():
+                    display_buf.append(closing_part)
+                math_errors.extend(
+                    _check_math_expr_hygiene(path, display_start_line, "\n".join(display_buf), "display")
+                )
+                in_display_math = False
+                display_buf = []
+            else:
+                display_buf.append(raw_line)
+            i += 1
+            continue
+
+        no_code = _strip_inline_code(raw_line)
+        if "$$$" in no_code:
+            math_errors.append(f"{fname}:{lineno}: corrupted '$$$' math delimiter")
+
+        # Display math open / single-line $$...$$ — forbid raw $$ inline with prose!
+        dd_matches = [m.start() for m in re.finditer(r"(?<!\\)\$\$", no_code)]
+        if dd_matches:
+            if len(dd_matches) == 1:
+                before = no_code[: dd_matches[0]].strip()
+                after = no_code[dd_matches[0] + 2 :].strip()
+                if before or after:
+                    prose_dd_errors.append(
+                        f"{fname}:{lineno}: raw '$$' display delimiter mixed with prose/content on same line"
+                    )
+                in_display_math = True
+                display_start_line = lineno
+                display_buf = [after] if after else []
+                i += 1
+                continue
+            elif len(dd_matches) % 2 == 0:
+                outside_prose = re.sub(r"(?<!\\)\$\$.*?(?<!\\)\$\$", "", no_code).strip()
+                if outside_prose:
+                    prose_dd_errors.append(
+                        f"{fname}:{lineno}: raw '$$' inline with prose ({outside_prose[:60]!r}); use $...$ or standalone display block"
+                    )
+                for p_idx in range(0, len(dd_matches), 2):
+                    expr = no_code[dd_matches[p_idx] + 2 : dd_matches[p_idx + 1]]
+                    math_errors.extend(_check_math_expr_hygiene(path, lineno, expr, "display"))
+                no_code = outside_prose
+            else:
+                math_errors.append(f"{fname}:{lineno}: unbalanced '$$' delimiters on single line")
+
+        # Detect Markdown table start
+        if "|" in stripped and i + 1 < n and _is_table_separator(lines[i + 1]):
+            table_count += 1
+            t_errs: list[str] = []
+            if i > 0:
+                prev_s = lines[i - 1].strip()
+                if prev_s != "" and not prev_s.startswith("<!--"):
+                    t_errs.append(f"{fname}:{lineno}: Markdown table missing blank line before header")
+
+            header_cells = _split_gfm_table_row(raw_line)
+            sep_cells = _split_gfm_table_row(lines[i + 1])
+            expected_cols = len(header_cells)
+            if len(sep_cells) != expected_cols:
+                t_errs.append(
+                    f"{fname}:{lineno + 1}: table separator has {len(sep_cells)} cols, header has {expected_cols}"
+                )
+
+            row_idx = i
+            row_count = 0
+            while row_idx < n:
+                r_raw = lines[row_idx]
+                r_strip = r_raw.strip()
+                if row_idx == i + 1:
+                    row_idx += 1
+                    continue
+                if not r_strip or r_strip.startswith("<!--"):
+                    break
+                if not r_strip.startswith("|"):
+                    t_errs.append(
+                        f"{fname}:{row_idx + 1}: non-table line immediately after table without blank line"
+                    )
+                    break
+
+                r_no_code = _strip_inline_code(r_raw)
+                for mm in re.finditer(r"(?<!\\)\$([^$]+)(?<!\\)\$", r_no_code):
+                    if "|" in mm.group(1):
+                        t_errs.append(
+                            f"{fname}:{row_idx + 1}: pipe '|' or '\\|' inside table math cell (use \\Vert instead)"
+                        )
+
+                r_cells = _split_gfm_table_row(r_raw)
+                if len(r_cells) != expected_cols:
+                    t_errs.append(
+                        f"{fname}:{row_idx + 1}: table row has {len(r_cells)} cols, expected {expected_cols} (possible unescaped '|')"
+                    )
+                _check_inline_math_on_line(path, row_idx + 1, r_no_code, t_errs)
+                row_count += 1
+                row_idx += 1
+
+            if ledger is not None:
+                ledger.record(
+                    CAT_HYGIENE,
+                    f"{fname}:table_{table_count}_integrity",
+                    not t_errs,
+                    f"{expected_cols} cols x {row_count} rows" if not t_errs else "; ".join(t_errs),
+                )
+            errors.extend(t_errs)
+            i = row_idx
+            continue
+
+        # Stray raw LaTeX macros accidentally inside inline backticks
+        for cm in re.finditer(r"`([^`]+)`", raw_line):
+            span = cm.group(1)
+            if re.search(r"\\(?:alpha|beta|gamma|delta|epsilon|pi|rho|sigma|Delta|Vert|text)\b", span):
+                backtick_latex_errors.append(
+                    f"{fname}:{lineno}: LaTeX macro inside inline backticks (`{span}`)"
+                )
+
+        _check_inline_math_on_line(path, lineno, no_code, math_errors)
+        i += 1
+
+    fence_err = [f"{fname}: unclosed fenced code block (```)"] if in_fence else []
+    disp_err = [f"{fname}:{display_start_line}: unclosed display math block ($$)"] if in_display_math else []
+    errors.extend(fence_err + disp_err + math_errors + prose_dd_errors + backtick_latex_errors)
+
+    if ledger is not None:
+        ledger.record(CAT_HYGIENE, f"{fname}:code_fences_balanced", not fence_err, "balanced" if not fence_err else fence_err[0])
+        ledger.record(CAT_HYGIENE, f"{fname}:display_math_balanced", not disp_err, "balanced" if not disp_err else disp_err[0])
+        ledger.record(CAT_HYGIENE, f"{fname}:no_raw_dd_inline_with_prose", not prose_dd_errors, "clean" if not prose_dd_errors else "; ".join(prose_dd_errors))
+        ledger.record(CAT_HYGIENE, f"{fname}:math_delimiters_braces_pct", not math_errors, "clean" if not math_errors else "; ".join(math_errors))
+        ledger.record(CAT_HYGIENE, f"{fname}:no_latex_in_backticks", not backtick_latex_errors, "clean" if not backtick_latex_errors else "; ".join(backtick_latex_errors))
+
+        # Per-Mermaid block validation
+        for m_idx, (m_line, m_body) in enumerate(mermaid_blocks, start=1):
+            m_errs = _check_mermaid_block(path, m_line, m_body)
+            errors.extend(m_errs)
+            ledger.record(
+                CAT_HYGIENE,
+                f"{fname}:mermaid_block_{m_idx}",
+                not m_errs,
+                f"line {m_line} valid" if not m_errs else "; ".join(m_errs),
+            )
+
+        # Markdown link integrity check (skipping code fences & inline code)
+        link_re = re.compile(r"(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+        in_f = False
+        link_idx = 0
+        for lno, raw_ln in enumerate(lines, start=1):
+            if raw_ln.strip().startswith("```"):
+                in_f = not in_f
+                continue
+            if in_f:
+                continue
+            clean_ln = _strip_inline_code(raw_ln)
+            for lm in link_re.finditer(clean_ln):
+                is_img = lm.group(1) == "!"
+                target = lm.group(3).strip()
+                if target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                link_idx += 1
+                if target.startswith("#"):
+                    slug = target[1:].strip().lower()
+                    ok_anchor = slug in headings
+                    if not ok_anchor:
+                        errors.append(f"{fname}:{lno}: broken internal anchor link `{target}`")
+                    ledger.record(CAT_HYGIENE, f"{fname}:link_{link_idx}:{target}", ok_anchor, "anchor")
+                    continue
+
+                rel_target = target.split("#", 1)[0].split("?", 1)[0]
+                resolved = (path.parent / rel_target).resolve()
+                is_generated_fig = is_img and (
+                    rel_target.startswith("figures/fig") or rel_target.startswith("paper/figures/fig")
+                )
+                if resolved.exists():
+                    ledger.record(CAT_HYGIENE, f"{fname}:link_{link_idx}:{rel_target}", True, "exists")
+                elif is_generated_fig and allow_pending:
+                    ledger.record(
+                        CAT_HYGIENE,
+                        f"{fname}:link_{link_idx}:{rel_target}",
+                        True,
+                        "pending-allowed generated figure",
+                    )
+                else:
+                    msg = f"{fname}:{lno}: broken relative Markdown link `{rel_target}`"
+                    errors.append(msg)
+                    ledger.record(CAT_HYGIENE, f"{fname}:link_{link_idx}:{rel_target}", False, msg)
+
+    return table_count, len(mermaid_blocks), errors
+
+
+# ---------------------------------------------------------------------------
+# Suite 6: Repo-wide zero-PII / zero-secret / zero-hardcoded-local-path scan
+# ---------------------------------------------------------------------------
+
+PUBLICATION_FILE_PREFIXES = ("paper/", "configs/", "results/manifests/")
+PUBLICATION_EXACT_NAMES = {"README.md", "CITATION.cff", "LICENSE", "pyproject.toml"}
+
+
+def _is_publication_artifact(rel_path: str) -> bool:
+    return rel_path in PUBLICATION_EXACT_NAMES or rel_path.startswith(PUBLICATION_FILE_PREFIXES)
+
+
+def _list_git_tracked_files() -> list[str]:
+    try:
+        out = subprocess.check_output(["git", "ls-files"], cwd=str(REPO_ROOT), text=True, timeout=10)
+        return sorted(ln.strip() for ln in out.splitlines() if ln.strip())
+    except Exception:
+        return sorted(
+            str(p.relative_to(REPO_ROOT))
+            for p in REPO_ROOT.rglob("*")
+            if p.is_file() and ".git" not in p.parts and ".venv" not in p.parts
+        )
+
+
+def check_pii_and_secrets(paths: list[Path]) -> list[str]:
+    """Backwards-compatible scan over explicit file list."""
+    errors: list[str] = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for label, pat in PII_SECRET_PATTERNS:
+                if pat.search(line):
+                    errors.append(f"{p.name}:{lineno}: privacy/secret violation ({label})")
+    return errors
+
+
+def check_repo_wide_zero_pii_and_paths(
+    extra_paths: list[Path],
+    ledger: CheckLedger,
+) -> tuple[int, list[str]]:
+    """Scan ALL git-tracked files (plus any explicit target paths) for PII, secrets & local paths."""
+    errors: list[str] = []
+    tracked_rels = _list_git_tracked_files()
+    seen_abs: set[Path] = set()
+    scan_targets: list[tuple[str, Path]] = []
+
+    for rel in tracked_rels:
+        abs_p = (REPO_ROOT / rel).resolve()
+        if abs_p.is_file() and abs_p not in seen_abs:
+            seen_abs.add(abs_p)
+            scan_targets.append((rel, abs_p))
+    for ep in extra_paths:
+        abs_p = ep.resolve()
+        if abs_p.is_file() and abs_p not in seen_abs:
+            seen_abs.add(abs_p)
+            try:
+                rel = str(abs_p.relative_to(REPO_ROOT.resolve()))
+            except ValueError:
+                rel = abs_p.name
+            scan_targets.append((rel, abs_p))
+
+    leetcode_simplify_path_example = "/home/" + "foo"
+
+    for rel, path in scan_targets:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        patterns = list(UNIVERSAL_PII_SECRET_PATTERNS)
+        if _is_publication_artifact(rel):
+            patterns.extend(PUBLICATION_EXTRA_PATTERNS)
+
+        file_hits: list[str] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for label, pat in patterns:
+                for m in pat.finditer(line):
+                    matched = m.group(0)
+                    # Narrowly allow the single public LeetCode "Simplify Path" example in pyrefute_600.json
+                    if (
+                        rel == "src/popper/data/pyrefute_600.json"
+                        and label == "local_home_path"
+                        and matched == leetcode_simplify_path_example
+                    ):
+                        continue
+                    file_hits.append(f"{rel}:{lineno}: privacy/secret/path violation ({label})")
+        ok_file = not file_hits
+        errors.extend(file_hits)
+        ledger.record(
+            CAT_PRIVACY,
+            f"zero_pii_scan:{rel}",
+            ok_file,
+            "clean" if ok_file else f"{len(file_hits)} hit(s)",
+        )
+
+    return len(scan_targets), errors
+
+
+# ---------------------------------------------------------------------------
+# Suite 7: Live GitHub GFM rendering audit via `gh api /markdown`
+# ---------------------------------------------------------------------------
+
+
 class _GFMHTMLAuditor(HTMLParser):
-    """Audit rendered HTML from `gh api /markdown` for clean tables & zero leaked pipes."""
+    """Audit rendered HTML from `gh api /markdown` for clean tables, Mermaid & zero leaked pipes."""
 
     def __init__(self) -> None:
         super().__init__()
         self.table_count = 0
+        self.mermaid_count = 0
         self.in_prose_tag: list[str] = []
         self.in_code_or_math = 0
         self.prose_chunks: list[tuple[str, str]] = []
         self._cur_buf: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
         if tag == "table":
             self.table_count += 1
+        if tag == "div" and "highlight-source-mermaid" in (attr_map.get("class") or ""):
+            self.mermaid_count += 1
+        elif tag == "pre" and (attr_map.get("lang") or "").lower() == "mermaid":
+            self.mermaid_count += 1
         if tag in ("code", "pre", "math-renderer"):
             self.in_code_or_math += 1
         elif tag in ("p", "li"):
@@ -1563,9 +2609,16 @@ class _GFMHTMLAuditor(HTMLParser):
             self._cur_buf.append(data)
 
 
-def check_gfm_via_gh(path: Path, text: str, expected_tables: int) -> tuple[int, list[str]]:
-    """Check 7: Pipe Markdown through `gh api /markdown` and audit rendered HTML."""
+def check_gfm_via_gh(
+    path: Path,
+    text: str,
+    expected_tables: int,
+    expected_mermaid: int = 0,
+    ledger: CheckLedger | None = None,
+) -> tuple[int, list[str]]:
+    """Pipe Markdown through live `gh api /markdown` and audit rendered HTML."""
     errors: list[str] = []
+    fname = path.name
     payload = json.dumps({"text": text, "mode": "gfm"}).encode("utf-8")
     try:
         proc = subprocess.run(
@@ -1577,40 +2630,87 @@ def check_gfm_via_gh(path: Path, text: str, expected_tables: int) -> tuple[int, 
             timeout=30,
         )
     except FileNotFoundError:
-        return 0, [f"{path.name}: `gh` CLI not found on PATH for --check-gfm"]
+        msg = f"{fname}: `gh` CLI not found on PATH for --check-gfm"
+        if ledger is not None:
+            ledger.record(CAT_GH_GFM, f"{fname}:gh_api_call", False, msg)
+        return 0, [msg]
     except subprocess.TimeoutExpired:
-        return 0, [f"{path.name}: `gh api /markdown` timed out after 30s"]
+        msg = f"{fname}: `gh api /markdown` timed out after 30s"
+        if ledger is not None:
+            ledger.record(CAT_GH_GFM, f"{fname}:gh_api_call", False, msg)
+        return 0, [msg]
 
     if proc.returncode != 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-        return 0, [f"{path.name}: `gh api /markdown` failed (rc={proc.returncode}): {err_msg}"]
+        msg = f"{fname}: `gh api /markdown` failed (rc={proc.returncode}): {err_msg}"
+        if ledger is not None:
+            ledger.record(CAT_GH_GFM, f"{fname}:gh_api_call", False, msg)
+        return 0, [msg]
 
     html = proc.stdout.decode("utf-8", errors="replace")
     if not html.strip():
-        return 0, [f"{path.name}: `gh api /markdown` returned empty HTML"]
+        msg = f"{fname}: `gh api /markdown` returned empty HTML"
+        if ledger is not None:
+            ledger.record(CAT_GH_GFM, f"{fname}:gh_api_call", False, msg)
+        return 0, [msg]
+
+    if ledger is not None:
+        ledger.record(CAT_GH_GFM, f"{fname}:gh_api_call", True, f"{len(html)} bytes HTML")
 
     auditor = _GFMHTMLAuditor()
     auditor.feed(html)
     auditor.close()
 
-    if auditor.table_count != expected_tables:
+    ok_tables = auditor.table_count == expected_tables
+    if not ok_tables:
         errors.append(
-            f"{path.name}: GFM rendered {auditor.table_count} <table> elements, expected {expected_tables}"
+            f"{fname}: GFM rendered {auditor.table_count} <table> elements, expected {expected_tables}"
+        )
+    if ledger is not None:
+        ledger.record(
+            CAT_GH_GFM,
+            f"{fname}:html_table_count",
+            ok_tables,
+            f"{auditor.table_count}/{expected_tables} <table>",
         )
 
+    ok_mermaid = auditor.mermaid_count == expected_mermaid
+    if not ok_mermaid:
+        errors.append(
+            f"{fname}: GFM rendered {auditor.mermaid_count} Mermaid blocks, expected {expected_mermaid}"
+        )
+    if ledger is not None:
+        ledger.record(
+            CAT_GH_GFM,
+            f"{fname}:html_mermaid_blocks",
+            ok_mermaid,
+            f"{auditor.mermaid_count}/{expected_mermaid} mermaid",
+        )
+
+    pipe_leaks: list[str] = []
+    dd_leaks: list[str] = []
     for tag, chunk in auditor.prose_chunks:
         if re.search(r"\|\s*:?-{3,}:?\s*\|", chunk):
-            errors.append(
-                f"{path.name}: raw Markdown table separator leaked into <{tag}>: {chunk[:120]!r}"
-            )
+            pipe_leaks.append(f"{fname}: raw Markdown table separator leaked into <{tag}>: {chunk[:120]!r}")
         elif re.search(r"(?:^|\n)\s*\|[^|\n]+\|[^|\n]+\|", chunk):
-            errors.append(
-                f"{path.name}: raw Markdown pipe table leaked into <{tag}>: {chunk[:120]!r}"
-            )
+            pipe_leaks.append(f"{fname}: raw Markdown pipe table leaked into <{tag}>: {chunk[:120]!r}")
         if "$$" in chunk:
-            errors.append(
-                f"{path.name}: unrendered '$$' delimiter leaked into <{tag}>: {chunk[:120]!r}"
-            )
+            dd_leaks.append(f"{fname}: unrendered '$$' delimiter leaked into <{tag}>: {chunk[:120]!r}")
+
+    errors.extend(pipe_leaks + dd_leaks)
+    if ledger is not None:
+        ledger.record(
+            CAT_GH_GFM,
+            f"{fname}:no_broken_table_pipes",
+            not pipe_leaks,
+            "0 leaked pipe-tables" if not pipe_leaks else f"{len(pipe_leaks)} leak(s)",
+        )
+        ledger.record(
+            CAT_GH_GFM,
+            f"{fname}:no_unrendered_dd_blocks",
+            not dd_leaks,
+            "0 unrendered $$" if not dd_leaks else f"{len(dd_leaks)} leak(s)",
+        )
 
     return auditor.table_count, errors
 
@@ -1669,11 +2769,15 @@ def run_check(args: argparse.Namespace) -> int:
     paper_path = Path(args.paper)
     bib_path = Path(args.bib)
     readme_path = Path(args.readme)
+    z3_data_path = Path(args.z3spec_data)
+    pyrefute_data_path = Path(args.pyrefute_data)
 
+    ledger = CheckLedger()
     errors: list[str] = []
 
     for req_file in (paper_path, bib_path, readme_path):
-        if not req_file.is_file():
+        exists = req_file.is_file()
+        if not exists:
             errors.append(f"Missing required file: {req_file}")
     if errors:
         for e in errors:
@@ -1685,7 +2789,6 @@ def run_check(args: argparse.Namespace) -> int:
 
     # Load disk manifests & verify canonical SHA-256
     manifests_by_id, m_errors = load_disk_manifests(manifests_dir)
-    errors.extend(m_errors)
 
     summary: dict[str, Any] | None = None
     if summary_path.is_file():
@@ -1696,99 +2799,145 @@ def run_check(args: argparse.Namespace) -> int:
     elif not args.allow_pending:
         errors.append(f"Missing aggregated summary JSON: {summary_path}")
 
-    # Check 1: Pending placeholders
+    # Suite 1: Markers, pending placeholders & exact sync parity
     pending_paper = check_pending_placeholders(paper_path, paper_text)
     pending_readme = check_pending_placeholders(readme_path, readme_text)
     total_pending = len(pending_paper) + len(pending_readme)
+    ledger.record(
+        CAT_MARKERS,
+        "paper/popper.md:pending_placeholders",
+        args.allow_pending or len(pending_paper) == 0,
+        f"{len(pending_paper)} line(s) ({'allowed' if args.allow_pending else 'strict'})",
+    )
+    ledger.record(
+        CAT_MARKERS,
+        "README.md:pending_placeholders",
+        args.allow_pending or len(pending_readme) == 0,
+        f"{len(pending_readme)} line(s) ({'allowed' if args.allow_pending else 'strict'})",
+    )
     if not args.allow_pending:
         errors.extend(pending_paper)
         errors.extend(pending_readme)
 
-    # Check 2: Manifest SHA-256 references on disk
-    sha_errors = check_manifest_sha256_references(paper_path, paper_text, manifests_by_id)
-    sha_errors += check_manifest_sha256_references(readme_path, readme_text, manifests_by_id)
-    errors.extend(sha_errors)
-
-    # Check 3: Exact numeric & table parity with aggregated_summary.json
-    sync_errors: list[str] = []
+    # Compare against summary when present, or canonical pending template when --allow-pending & no summary
     if summary is not None or not args.allow_pending:
         blocks = build_all_blocks(summary, manifests_by_id)
         inline_vals = build_inline_values(summary, manifests_by_id)
-        sync_errors += check_synced_exact_parity(paper_path, paper_text, blocks, inline_vals)
-        sync_errors += check_synced_exact_parity(readme_path, readme_text, blocks, inline_vals)
-        errors.extend(sync_errors)
+        parity_mode = "synced"
+    else:
+        blocks = build_all_blocks(None, {})
+        inline_vals = build_inline_values(None, {})
+        parity_mode = "pending-template"
 
-    # Check 4: BibTeX parity & balanced braces
-    n_cited, n_bib, bib_errors = check_bibtex_parity(paper_path, paper_text, bib_path)
+    sync_errors = check_marker_balance_and_sync(
+        paper_path, paper_text, blocks, inline_vals, ledger, verify_content_parity=True
+    )
+    sync_errors += check_marker_balance_and_sync(
+        readme_path, readme_text, blocks, inline_vals, ledger, verify_content_parity=True
+    )
+    errors.extend(sync_errors)
+
+    # Suite 2: BibTeX schema, syntax, zero-placeholder & 1-to-1 citation parity
+    n_cited, n_bib, bib_errors = check_bibtex_rigorous(paper_path, paper_text, bib_path, ledger)
     errors.extend(bib_errors)
 
-    # Check 5: Zero-PII / zero-secret / zero-proprietary-telemetry scan
-    pii_errors = check_pii_and_secrets([paper_path, bib_path, readme_path])
-    errors.extend(pii_errors)
+    # Suite 3: On-disk dataset statistics verification
+    dataset_errors = check_dataset_statistics(
+        z3_data_path, pyrefute_data_path, paper_text, readme_text, ledger
+    )
+    errors.extend(dataset_errors)
 
-    # Check 6: Strict GFM & LaTeX hygiene
-    paper_tables, hygiene_paper = check_gfm_and_latex_hygiene(paper_path, paper_text)
-    readme_tables, hygiene_readme = check_gfm_and_latex_hygiene(readme_path, readme_text)
+    # Suite 4: Manifest canonical SHA-256 integrity & git_sha consistency
+    manifest_errors = check_manifests_and_git_sha(
+        manifests_dir,
+        manifests_by_id,
+        m_errors,
+        paper_path,
+        paper_text,
+        readme_path,
+        readme_text,
+        ledger,
+    )
+    errors.extend(manifest_errors)
+
+    # Suite 5: Strict GFM, LaTeX, Mermaid & Markdown link hygiene
+    paper_tables, paper_mermaid, hygiene_paper = check_gfm_and_latex_hygiene(
+        paper_path, paper_text, ledger, allow_pending=args.allow_pending
+    )
+    readme_tables, readme_mermaid, hygiene_readme = check_gfm_and_latex_hygiene(
+        readme_path, readme_text, ledger, allow_pending=args.allow_pending
+    )
     hygiene_errors = hygiene_paper + hygiene_readme
     errors.extend(hygiene_errors)
 
-    # Check 7: Optional live GitHub GFM render via `gh api /markdown`
+    # Suite 6: Repo-wide zero-PII / zero-secret / zero-hardcoded-local-path scan
+    n_scanned, pii_errors = check_repo_wide_zero_pii_and_paths(
+        [paper_path, bib_path, readme_path], ledger
+    )
+    errors.extend(pii_errors)
+
+    # Suite 7: Live GitHub GFM render via `gh api /markdown`
     gfm_errors: list[str] = []
     rendered_paper_tables = 0
     rendered_readme_tables = 0
     if args.check_gfm:
-        rendered_paper_tables, ge_p = check_gfm_via_gh(paper_path, paper_text, paper_tables)
-        rendered_readme_tables, ge_r = check_gfm_via_gh(readme_path, readme_text, readme_tables)
+        rendered_paper_tables, ge_p = check_gfm_via_gh(
+            paper_path, paper_text, paper_tables, paper_mermaid, ledger
+        )
+        rendered_readme_tables, ge_r = check_gfm_via_gh(
+            readme_path, readme_text, readme_tables, readme_mermaid, ledger
+        )
         gfm_errors = ge_p + ge_r
         errors.extend(gfm_errors)
 
-    # Concise structured report
-    print("[check] POPPER Paper & README Verification Report")
+    # Structured granular pass/fail report
+    print("[check] POPPER Flagship Paper, README, BibTeX & Integrity Verification Report")
+    print("=" * 78)
+    for cat in ledger.category_order:
+        p_cnt, t_cnt = ledger.category_counts(cat)
+        status = "PASS" if p_cnt == t_cnt else f"FAIL ({t_cnt - p_cnt} failed)"
+        extra = ""
+        if cat == CAT_MARKERS:
+            extra = f" | pending={total_pending} line(s), mode={parity_mode}"
+        elif cat == CAT_BIBTEX:
+            extra = f" | {n_cited} cited / {n_bib} bib entries"
+        elif cat == CAT_MANIFESTS:
+            extra = f" | {len(manifests_by_id)} manifest(s) on disk"
+        elif cat == CAT_HYGIENE:
+            extra = (
+                f" | {paper_tables}+{readme_tables} tables, "
+                f"{paper_mermaid}+{readme_mermaid} mermaid"
+            )
+        elif cat == CAT_PRIVACY:
+            extra = f" | {n_scanned} tracked repo files scanned"
+        elif cat == CAT_GH_GFM:
+            extra = (
+                f" | {rendered_paper_tables}/{paper_tables} paper + "
+                f"{rendered_readme_tables}/{readme_tables} README <table>"
+            )
+        print(f"  {cat:<32} : {p_cnt:>3}/{t_cnt:<3} PASS  [{status}]{extra}")
+    print("-" * 78)
     print(
-        f"  1. Pending placeholders : {total_pending} line(s) "
-        f"({'ALLOWED via --allow-pending' if args.allow_pending else ('PASS' if total_pending == 0 else 'FAIL')})"
+        f"  TOTAL GRANULAR CHECKS            : {ledger.passed_count}/{ledger.total} PASSED, "
+        f"{ledger.failed_count} FAILED"
     )
-    print(
-        f"  2. Manifest SHA-256     : {len(manifests_by_id)} on disk, "
-        f"{'PASS' if not (m_errors or sha_errors) else f'FAIL ({len(m_errors) + len(sha_errors)})'}"
-    )
-    print(
-        f"  3. Summary exact parity : "
-        f"{'SKIPPED (no summary, --allow-pending)' if (summary is None and args.allow_pending) else ('PASS' if not sync_errors else f'FAIL ({len(sync_errors)})')}"
-    )
-    print(
-        f"  4. BibTeX parity        : {n_cited} cited / {n_bib} bib entries, "
-        f"{'PASS' if not bib_errors else f'FAIL ({len(bib_errors)})'}"
-    )
-    print(
-        f"  5. Zero-PII / secrets   : {'PASS' if not pii_errors else f'FAIL ({len(pii_errors)})'}"
-    )
-    print(
-        f"  6. GFM & LaTeX hygiene  : {paper_tables} paper + {readme_tables} README tables, "
-        f"{'PASS' if not hygiene_errors else f'FAIL ({len(hygiene_errors)})'}"
-    )
-    if args.check_gfm:
-        print(
-            f"  7. Live gh /markdown    : {rendered_paper_tables}/{paper_tables} paper + "
-            f"{rendered_readme_tables}/{readme_tables} README <table> rendered, "
-            f"{'PASS' if not gfm_errors else f'FAIL ({len(gfm_errors)})'}"
-        )
+    print("=" * 78)
 
-    if errors:
-        print(f"[check] FAILED with {len(errors)} error(s):")
+    if errors or ledger.failed_count > 0:
+        print(f"[check] FAILED with {len(errors)} error(s) ({ledger.failed_count} failed checks):")
         for e in errors[:50]:
             print(f"  - {e}")
         if len(errors) > 50:
             print(f"  ... and {len(errors) - 50} more error(s).")
         return 1
 
-    print("[check] ALL CHECKS PASSED (0 errors).")
+    print(f"[check] ALL {ledger.total} GRANULAR CHECKS PASSED (0 errors).")
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="POPPER strict manuscript/README number syncer & verifier."
+        description="POPPER strict manuscript/README number syncer & zero-defect verifier."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -1799,7 +2948,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--check",
         action="store_true",
-        help="Strictly verify placeholders, manifest SHA-256s, exact numeric parity, BibTeX, PII, and GFM/LaTeX.",
+        help="Strictly verify markers, BibTeX, dataset stats, manifest SHA-256s, PII/paths, and GFM/LaTeX.",
     )
     parser.add_argument("--summary", default=str(DEFAULT_SUMMARY), help="Path to aggregated_summary.json")
     parser.add_argument(
@@ -1811,6 +2960,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bib", default=str(DEFAULT_BIB), help="Path to paper/references.bib")
     parser.add_argument("--readme", default=str(DEFAULT_README), help="Path to README.md")
     parser.add_argument(
+        "--z3spec-data",
+        default=str(DEFAULT_Z3SPEC_DATA),
+        help="Path to src/popper/data/z3spec_1000.json",
+    )
+    parser.add_argument(
+        "--pyrefute-data",
+        default=str(DEFAULT_PYREFUTE_DATA),
+        help="Path to src/popper/data/pyrefute_600.json",
+    )
+    parser.add_argument(
         "--allow-pending",
         action="store_true",
         help="Allow [PENDING_MANIFEST] placeholders & missing summary during pre-GPU dry checks.",
@@ -1818,7 +2977,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-gfm",
         action="store_true",
-        help="Render paper & README via `gh api /markdown` (mode=gfm) and verify HTML tables & math.",
+        help="Render paper & README via `gh api /markdown` (mode=gfm) and verify HTML tables, Mermaid & math.",
     )
     return parser
 

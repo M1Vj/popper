@@ -45,23 +45,25 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Bytecode syntax check (src/popper and scripts)
+      - name: Bytecode syntax check (src/popper, scripts, and tests)
         run: |
           python - <<'PY'
           import pathlib
           import py_compile
 
-          targets = sorted(pathlib.Path("src/popper").rglob("*.py")) + sorted(
-              pathlib.Path("scripts").rglob("*.py")
+          targets = (
+              sorted(pathlib.Path("src/popper").rglob("*.py"))
+              + sorted(pathlib.Path("scripts").rglob("*.py"))
+              + sorted(pathlib.Path("tests").rglob("*.py"))
           )
-          assert targets, "No Python source files discovered under src/popper/ or scripts/"
+          assert targets, "No Python source files discovered under src/popper/, scripts/, or tests/"
           for path in targets:
               py_compile.compile(str(path), doraise=True)
           print(f"[py_compile] Compiled {len(targets)} Python files with zero syntax errors.")
           PY
 
-      - name: Run fast synthetic unit test suite
-        run: pytest -v
+      - name: Run full offline CPU unit test suite
+        run: pytest -v --durations=10
 
       - name: Verify SHA-256 integrity and schema of committed manifests
         run: |
