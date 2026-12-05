@@ -235,12 +235,19 @@ def ast_eval_function(
     max_steps: int = 2048,
 ) -> int:
     """Evaluate a pure Python function AST directly without `exec`."""
+    tree = ast.parse(code)
     fn = _extract_func_def(code, entry_point)
+    helpers: dict[str, ast.FunctionDef] = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name != fn.name
+    }
     param_names = [a.arg for a in fn.args.args]
     if len(param_names) != len(args):
         raise ValueError(f"Expected {len(param_names)} args, got {len(args)}")
     env: dict[str, Any] = {name: int(val) for name, val in zip(param_names, args)}
     steps = [0]
+    call_depth = [0]
 
     def _tick() -> None:
         steps[0] += 1
@@ -350,7 +357,45 @@ def ast_eval_function(
             return _eval_expr(node.body) if _eval_expr(node.test) else _eval_expr(node.orelse)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
+            if fname in helpers and not node.keywords:
+                if call_depth[0] >= 4:
+                    raise UnsupportedASTError("Helper function call depth exceeded")
+                hfn = helpers[fname]
+                h_params = [a.arg for a in hfn.args.args]
+                n_def = len(hfn.args.defaults)
+                n_req = len(h_params) - n_def
+                if n_req <= len(node.args) <= len(h_params):
+                    call_vals = [_eval_expr(a) for a in node.args]
+                    if len(call_vals) < len(h_params):
+                        for d_node in hfn.args.defaults[len(call_vals) - n_req :]:
+                            call_vals.append(_eval_expr(d_node))
+                    saved_env = dict(env)
+                    for pname, pval in zip(h_params, call_vals):
+                        env[pname] = pval
+                    call_depth[0] += 1
+                    try:
+                        _exec_stmts(hfn.body)
+                        h_res: Any = 0
+                    except _ReturnSignal as hsig:
+                        h_res = hsig.value
+                    finally:
+                        call_depth[0] -= 1
+                        env.clear()
+                        env.update(saved_env)
+                    return h_res
             cargs = [_eval_expr(a) for a in node.args]
+            if fname == "len" and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
+                return len(cargs[0])
+            if fname == "sorted" and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
+                rev = False
+                for kw in node.keywords:
+                    if kw.arg == "reverse" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                        rev = bool(kw.value.value)
+                    else:
+                        raise UnsupportedASTError(f"Unsupported sorted keyword: {kw.arg}")
+                return tuple(sorted(cargs[0], reverse=rev))
+            if fname == "round" and len(cargs) == 1:
+                return round(cargs[0])
             if fname == "abs" and len(cargs) == 1:
                 return abs(cargs[0])
             if fname == "min":
@@ -393,6 +438,12 @@ def ast_eval_function(
                 if attr == "fabs" and len(cargs) == 1:
                     return abs(cargs[0])
             raise UnsupportedASTError(f"Unsupported method call: {node.func.attr}")
+        if isinstance(node, ast.Subscript):
+            seq = _eval_expr(node.value)
+            idx = int(_eval_expr(node.slice))
+            if not isinstance(seq, (tuple, list)):
+                raise UnsupportedASTError("Subscript only supported on tuple/list")
+            return seq[idx]
         if isinstance(node, (ast.Tuple, ast.List)):
             return tuple(_eval_expr(e) for e in node.elts)
         raise UnsupportedASTError(f"Unsupported expr: {type(node).__name__}")
@@ -402,7 +453,7 @@ def ast_eval_function(
             _tick()
             if isinstance(stmt, ast.Return):
                 val = _eval_expr(stmt.value) if stmt.value is not None else 0
-                raise _ReturnSignal(int(val))
+                raise _ReturnSignal(val if isinstance(val, tuple) else int(val))
             if isinstance(stmt, ast.Assign):
                 val = _eval_expr(stmt.value)
                 for target in stmt.targets:
@@ -458,6 +509,8 @@ def ast_eval_function(
                 for iv in rng_obj:
                     env[stmt.target.id] = iv
                     _exec_stmts(stmt.body)
+            elif isinstance(stmt, ast.FunctionDef):
+                helpers[stmt.name] = stmt
             elif isinstance(stmt, ast.Pass):
                 continue
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
@@ -1082,6 +1135,8 @@ class _Z3Lowerer:
                 for iv in rng_obj:
                     env[stmt.target.id] = self._const(iv)
                     env, returned, ret_val = self._lower_stmts(stmt.body, env, returned, ret_val)
+            elif isinstance(stmt, ast.FunctionDef):
+                helpers[stmt.name] = stmt
             elif isinstance(stmt, ast.Pass):
                 continue
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):

@@ -85,7 +85,7 @@ def build_falsify_prompt(
         f"{spec_section}\n"
         f"Candidate implementation P:\n```python\n{mutant_code.strip()}\n```\n\n"
         "Find ONE concrete input x* inside the input domain such that P(x*) != S(x*).\n"
-        "In at most 2 brief sentences (under 50 words), state the bug and a failing input, "
+        "In ONE brief sentence (under 25 words), state the bug without testing multiple inputs, "
         f"then immediately output your final counterexample as JSON inside <answer>{{{param_fmt}}}</answer>."
     )
 

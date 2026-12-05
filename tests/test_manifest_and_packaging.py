@@ -228,6 +228,20 @@ def test_z3spec_round_bankers_divmod_math_and_nonlinear() -> None:
     vr_nl = verify_synthesis(spec_nl, cand_nl)
     assert vr_nl.passed and vr_nl.verifier == "z3_unsat" and not vr_nl.used_fallback, vr_nl
 
+    # 5. Buggy candidates using nested/top-level helper FunctionDef, sorted, Subscript, and round
+    # MUST be refuted via exact `z3_sat` with `used_fallback=False` (ast_eval_function parity!)
+    buggy_helper_cand = (
+        "def clamp(x, lo, hi):\n"
+        "    return max(lo, min(hi, x))\n"
+        "def solve(a, b):\n"
+        "    def diff(x, y):\n"
+        "        return y - x + 1\n"
+        "    pair = sorted([a, b])\n"
+        "    return clamp(diff(pair[0], pair[1]) + round(a / 2), -10, 10)\n"
+    )
+    vr_bug = verify_synthesis(spec_nl, buggy_helper_cand)
+    assert (not vr_bug.passed) and vr_bug.verifier == "z3_sat" and (not vr_bug.used_fallback), vr_bug
+
 
 def test_z3spec_error_classification_runtime_and_ast_errors() -> None:
     """NameError/UnboundLocalError -> runtime_error (no fallback); wrong name/arity -> ast_error."""
