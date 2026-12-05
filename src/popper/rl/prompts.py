@@ -55,8 +55,8 @@ def build_synthesis_prompt(spec: SpecItem) -> str:
         "Task: Forward Program Synthesis.\n"
         f"{spec.description}\n\n"
         f"Write a pure Python function `{sig}` implementing this specification exactly for all inputs in the domain.\n"
-        "Return ONLY the concise Python function inside a single ```python ... ``` code block "
-        "(no comments, docstrings, explanation, or example usage)."
+        "Return ONLY a single flat pure Python function inside one ```python ... ``` code block "
+        "(integer arithmetic and conditionals only; no helper functions, imports, lists, floats, comments, docstrings, or explanation)."
     )
 
 
@@ -85,8 +85,8 @@ def build_falsify_prompt(
         f"{spec_section}\n"
         f"Candidate implementation P:\n```python\n{mutant_code.strip()}\n```\n\n"
         "Find ONE concrete input x* inside the input domain such that P(x*) != S(x*).\n"
-        "Keep your reasoning concise (at most 5 short lines), then immediately output your final counterexample as JSON inside "
-        f"<answer>{{{param_fmt}}}</answer>."
+        "In at most 2 brief sentences (under 50 words), state the bug and a failing input, "
+        f"then immediately output your final counterexample as JSON inside <answer>{{{param_fmt}}}</answer>."
     )
 
 
@@ -108,7 +108,7 @@ def build_exec_prompt(
         f"Candidate implementation P:\n```python\n{mutant_code.strip()}\n```\n\n"
         f"Concrete input x0: ({assign_str}).\n"
         "Compute BOTH the exact specification output S(x0) and the candidate program output P(x0).\n"
-        'Keep your calculation concise (at most 5 short lines), then immediately output BOTH integer outputs inside '
+        'Show brief arithmetic (at most 3 short lines, under 60 words), then immediately output BOTH integer outputs inside '
         '<answer>{"spec": <int>, "code": <int>}</answer>.'
     )
 

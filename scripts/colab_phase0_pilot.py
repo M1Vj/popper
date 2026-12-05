@@ -579,7 +579,18 @@ def main() -> int:
             "z3_fallback_reasons": dict(sorted(fb_reason_counts.items(), key=lambda kv: -kv[1])[:10]),
             "syn_trunc_rate": syn_trunc_rate,
             "ref_trunc_rate": ref_trunc_rate,
+            "syn_len_mean": round(float(np.mean(syn_lens)), 1),
+            "syn_len_p95": round(float(np.percentile(syn_lens, 95)), 1),
+            "ref_len_mean": round(float(np.mean(full_ref_lens)), 1),
+            "ref_len_p95": round(float(np.percentile(full_ref_lens, 95)), 1),
             "truncation_rate_512": trunc_rate,
+            "truncation_gate_passed": trunc_rate < 0.05,
+            "all_phase0_gates_passed": (
+                (blind_leakage < 0.15)
+                and (z3_fb_rate < 0.02)
+                and (trunc_rate < 0.05)
+                and smol_ok
+            ),
             "recommended_max_completion_tokens": 512 if trunc_rate < 0.05 else 768,
             "pilot_step_seconds": step_times,
             "mean_step_seconds": float(np.mean(step_times)),

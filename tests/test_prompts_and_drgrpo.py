@@ -424,6 +424,31 @@ def test_prefill_code_extraction_closing_fence_and_strat100() -> None:
     vr_bad = verify_synthesis(mod_spec, "def wrong_name(a, b):\n    return 0\n")
     assert (not vr_bad.passed) and vr_bad.verifier == "ast_error" and (not vr_bad.used_fallback)
 
+    # 4b2. Nested helper FunctionDef, top-level helper, list/Subscript, sorted, round, nonlinear mult & NameError!
+    helper_ref = "def solve(a, b):\n    lo = min(a, b)\n    hi = max(a, b)\n    return max(-10, min(10, hi - lo))\n"
+    helper_spec = SpecItem("helper_unit", "test", "interval_clamp", "solve", domain, "desc", helper_ref, 1)
+    nested_and_sorted_cand = (
+        "def clamp(x, lo, hi):\n"
+        "    return max(lo, min(hi, x))\n"
+        "def solve(a, b):\n"
+        "    def diff(x, y):\n"
+        "        return y - x\n"
+        "    pair = sorted([a, b])\n"
+        "    return clamp(diff(pair[0], pair[1]), -10, 10)\n"
+    )
+    vr_h = verify_synthesis(helper_spec, nested_and_sorted_cand)
+    assert vr_h.passed and vr_h.verifier == "z3_unsat" and (not vr_h.used_fallback), f"Expected z3_unsat, got {vr_h}"
+
+    # Runtime NameError crashes must classify as runtime_error (used_fallback=False, never fallback_128!)
+    vr_ne = verify_synthesis(helper_spec, "def solve(a, b):\n    return total + a\n")
+    assert (not vr_ne.passed) and vr_ne.verifier == "runtime_error" and (not vr_ne.used_fallback), f"Got {vr_ne}"
+
+    # Nonlinear multiplication & round(a / 2) lower cleanly to Z3 (used_fallback=False)
+    nl_ref = "def solve(a, b):\n    return a * b + (a ** 2)\n"
+    nl_spec = SpecItem("nl_unit", "test", "piecewise_lia", "solve", domain, "desc", nl_ref, 1)
+    vr_nl = verify_synthesis(nl_spec, "def solve(a, b):\n    return a * (b + a)\n")
+    assert vr_nl.passed and vr_nl.verifier == "z3_unsat" and (not vr_nl.used_fallback), f"Got {vr_nl}"
+
     # 4c. _trim_ids_to_code_fence trims post-fence prose cleanly without re-tokenization
     from popper.rl.colab_runner import _trim_ids_to_code_fence
 

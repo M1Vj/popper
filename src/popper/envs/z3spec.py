@@ -490,6 +490,8 @@ class _Z3Lowerer:
         self.var_prefix = var_prefix
         self.extra_constraints: list[z3.BoolRef] = []
         self._fresh_counter = 0
+        self._helpers: dict[str, ast.FunctionDef] = {}
+        self._call_depth = 0
 
     def _fresh_int(self, prefix: str) -> z3.ArithRef:
         self._fresh_counter += 1
@@ -642,18 +644,24 @@ class _Z3Lowerer:
             if isinstance(node.op, ast.Sub):
                 return lval - rval
             if isinstance(node.op, ast.Mult):
-                if self.logic == "QF_LIA":
-                    # Allow linear multiplication (at least one constant)
-                    if not (z3.is_int_value(lval) or z3.is_int_value(rval)):
-                        raise UnsupportedASTError("Nonlinear multiplication unsupported in QF_LIA")
                 return lval * rval
             if isinstance(node.op, ast.Div):
-                if rval == 0:
-                    raise ZeroDivisionError("division by zero")
-                return lval / rval
+                raise UnsupportedASTError("Floating-point division outside int/floor/ceil/trunc/round")
             if isinstance(node.op, ast.Pow):
-                if isinstance(rval, int) and 0 <= rval <= 12:
-                    return lval ** rval
+                is_const_exp = z3.is_bv_value(rval) if self.logic == "QF_BV" else z3.is_int_value(rval)
+                if is_const_exp:
+                    exp_v = rval.as_long()
+                    if exp_v == 0:
+                        return self._const(1)
+                    if exp_v == 1:
+                        return lval
+                    if exp_v == 2:
+                        return lval * lval
+                    if exp_v == 3:
+                        return lval * lval * lval
+                    is_const_base = z3.is_bv_value(lval) if self.logic == "QF_BV" else z3.is_int_value(lval)
+                    if is_const_base and 0 <= exp_v <= 12:
+                        return self._const(lval.as_long() ** exp_v)
                 raise UnsupportedASTError("Power out of bounds")
             if isinstance(node.op, ast.FloorDiv):
                 if self.logic == "QF_BV":
@@ -792,7 +800,73 @@ class _Z3Lowerer:
                     mode = "trunc" if fname in ("int", "trunc") else fname
                     return self._lower_rational_div_rounding(arg0, env, mode)
                 return self._as_val(self._lower_expr(arg0, env))
+            if fname == "round" and len(node.args) == 1:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.Div):
+                    lval = self._as_val(self._lower_expr(arg0.left, env))
+                    rval = self._as_val(self._lower_expr(arg0.right, env))
+                    if self.logic == "QF_LIA" and z3.is_int_value(rval) and rval.as_long() != 0:
+                        c = rval.as_long()
+                        num = lval if c > 0 else -lval
+                        den = abs(c)
+                        q, rem = self._python_floordiv_mod_lia(num, den)
+                        two_rem = 2 * rem
+                        is_odd_q = (q % 2) != 0
+                        return z3.If(
+                            two_rem > den,
+                            q + 1,
+                            z3.If(z3.And(two_rem == den, is_odd_q), q + 1, q),
+                        )
+                    raise UnsupportedASTError("Unsupported round(...) divisor")
+                return self._as_val(self._lower_expr(arg0, env))
+            if fname in self._helpers and not node.keywords:
+                if self._call_depth >= 4:
+                    raise UnsupportedASTError("Helper function call depth exceeded")
+                hfn = self._helpers[fname]
+                h_params = [a.arg for a in hfn.args.args]
+                n_def = len(hfn.args.defaults)
+                n_req = len(h_params) - n_def
+                if n_req <= len(node.args) <= len(h_params):
+                    call_vals = [self._lower_expr(a, env) for a in node.args]
+                    if len(call_vals) < len(h_params):
+                        for d_node in hfn.args.defaults[len(call_vals) - n_req :]:
+                            call_vals.append(self._lower_expr(d_node, env))
+                    child_env = dict(env)
+                    for pname, pval in zip(h_params, call_vals):
+                        child_env[pname] = pval
+                    self._call_depth += 1
+                    try:
+                        _, _, h_ret_val = self._lower_stmts(
+                            hfn.body, child_env, z3.BoolVal(False), self._const(0)
+                        )
+                    finally:
+                        self._call_depth -= 1
+                    return h_ret_val
             raw_args = [self._lower_expr(a, env) for a in node.args]
+            if fname == "len" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
+                return self._const(len(raw_args[0]))
+            if fname == "sorted" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
+                items = [self._as_val(x) for x in raw_args[0]]
+                if len(items) > 8:
+                    raise UnsupportedASTError("sorted(...) length > 8 unsupported in Z3")
+                rev = False
+                for kw in node.keywords:
+                    if kw.arg == "reverse" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                        rev = bool(kw.value.value)
+                    else:
+                        raise UnsupportedASTError(f"Unsupported sorted keyword: {kw.arg}")
+                arr = list(items)
+                n_arr = len(arr)
+                for ii in range(n_arr):
+                    for jj in range(0, n_arr - ii - 1):
+                        a_v, b_v = arr[jj], arr[jj + 1]
+                        if self.logic == "QF_BV":
+                            swap = z3.ULT(a_v, b_v) if rev else z3.UGT(a_v, b_v)
+                        else:
+                            swap = (a_v < b_v) if rev else (a_v > b_v)
+                        arr[jj] = z3.If(swap, b_v, a_v)
+                        arr[jj + 1] = z3.If(swap, a_v, b_v)
+                return tuple(arr)
             if fname == "min":
                 items = list(raw_args[0]) if (len(raw_args) == 1 and isinstance(raw_args[0], tuple)) else raw_args
                 if len(items) >= 1:
@@ -858,6 +932,25 @@ class _Z3Lowerer:
                     return x if self.logic == "QF_BV" else z3.If(x >= 0, x, -x)
             raise UnsupportedASTError(f"Unsupported method call in Z3 lowering: {node.func.attr}")
 
+        if isinstance(node, ast.Subscript):
+            seq = self._lower_expr(node.value, env)
+            if not isinstance(seq, tuple) or not seq:
+                raise UnsupportedASTError("Subscript only supported on non-empty tuple/list")
+            try:
+                idx_static = self._eval_static_int(node.slice, env)
+                if -len(seq) <= idx_static < len(seq):
+                    return seq[idx_static]
+                raise UnsupportedASTError("Static subscript index out of range")
+            except UnsupportedASTError:
+                pass
+            if len(seq) > 16:
+                raise UnsupportedASTError("Dynamic subscript sequence too long")
+            idx_sym = self._as_val(self._lower_expr(node.slice, env))
+            acc = self._as_val(seq[-1])
+            for pos in range(len(seq) - 2, -1, -1):
+                acc = z3.If(idx_sym == self._const(pos), self._as_val(seq[pos]), acc)
+            return acc
+
         if isinstance(node, (ast.Tuple, ast.List)):
             return tuple(self._as_val(self._lower_expr(e, env)) for e in node.elts)
 
@@ -877,6 +970,11 @@ class _Z3Lowerer:
                 vt, vf = env_t[k], env_f[k]
                 if vt is vf:
                     merged_env[k] = vt
+                elif isinstance(vt, tuple) and isinstance(vf, tuple) and len(vt) == len(vf):
+                    merged_env[k] = tuple(
+                        z3.If(cond, self._as_val(t), self._as_val(f))
+                        for t, f in zip(vt, vf)
+                    )
                 else:
                     merged_env[k] = z3.If(cond, self._as_val(vt), self._as_val(vf))
             elif k in env_t:
@@ -907,10 +1005,23 @@ class _Z3Lowerer:
                 val = self._lower_expr(stmt.value, env)
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
-                        new_v = self._as_val(val)
-                        env[target.id] = (
-                            z3.If(returned, env[target.id], new_v) if target.id in env else new_v
-                        )
+                        if isinstance(val, tuple):
+                            if (
+                                target.id in env
+                                and isinstance(env[target.id], tuple)
+                                and len(env[target.id]) == len(val)
+                            ):
+                                env[target.id] = tuple(
+                                    z3.If(returned, self._as_val(old_e), self._as_val(new_e))
+                                    for old_e, new_e in zip(env[target.id], val)
+                                )
+                            else:
+                                env[target.id] = val
+                        else:
+                            new_v = self._as_val(val)
+                            env[target.id] = (
+                                z3.If(returned, env[target.id], new_v) if target.id in env else new_v
+                            )
                     elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(val, tuple):
                         for t, v in zip(target.elts, val):
                             if not isinstance(t, ast.Name):
@@ -920,12 +1031,18 @@ class _Z3Lowerer:
                         raise UnsupportedASTError("Unsupported assignment target")
             elif isinstance(stmt, ast.AnnAssign):
                 if isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                    new_v = self._as_val(self._lower_expr(stmt.value, env))
-                    env[stmt.target.id] = (
-                        z3.If(returned, env[stmt.target.id], new_v) if stmt.target.id in env else new_v
-                    )
+                    val = self._lower_expr(stmt.value, env)
+                    if isinstance(val, tuple):
+                        env[stmt.target.id] = val
+                    else:
+                        new_v = self._as_val(val)
+                        env[stmt.target.id] = (
+                            z3.If(returned, env[stmt.target.id], new_v) if stmt.target.id in env else new_v
+                        )
                 elif not isinstance(stmt.target, ast.Name):
                     raise UnsupportedASTError("Unsupported annassign target")
+            elif isinstance(stmt, ast.FunctionDef):
+                self._helpers[stmt.name] = stmt
             elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 mod_name = stmt.module if isinstance(stmt, ast.ImportFrom) else (stmt.names[0].name if stmt.names else "")
                 if mod_name == "math":
@@ -973,7 +1090,14 @@ class _Z3Lowerer:
     def lower_function(
         self, code: str, z3_vars: Sequence[Any], entry_point: str | None = None
     ) -> tuple[Any, z3.BoolRef]:
+        tree = ast.parse(code)
         fn = _extract_func_def(code, entry_point)
+        self._helpers = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name != fn.name
+        }
+        self._call_depth = 0
         params = [a.arg for a in fn.args.args]
         if len(params) != len(z3_vars):
             raise UnsupportedASTError(f"Arity mismatch: expected {len(z3_vars)}, got {len(params)}")
@@ -1173,8 +1297,8 @@ def verify_synthesis(
     if not sb.ok or len(sb.results) != len(expected):
         return VerificationResult(
             passed=False,
-            verifier="fallback_128",
-            used_fallback=True,
+            verifier="runtime_error",
+            used_fallback=False,
             error=f"{sb.error or 'sandbox_failure'} | {z3_fb_reason}",
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )

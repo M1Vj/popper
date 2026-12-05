@@ -196,7 +196,10 @@ for job in JOBS:
         flush=True,
     )
     if rid == "phase0_calibration":
-        rc = subprocess.call([sys.executable, str(_p0_path)])
+        _p0_env = dict(os.environ)
+        if job.get("git_sha"):
+            _p0_env["POPPER_GIT_SHA"] = str(job["git_sha"])
+        rc = subprocess.call([sys.executable, str(_p0_path)], env=_p0_env)
         if rc != 0:
             print(f"[mega-burst] ERROR phase0_calibration rc={{rc}}", flush=True)
             if _ran_count == 0:
@@ -211,6 +214,7 @@ for job in JOBS:
             ok_gates = (
                 bool(m.get("blind_spec_gate_passed"))
                 and bool(m.get("z3_fallback_gate_passed"))
+                and bool(m.get("truncation_gate_passed", float(m.get("truncation_rate_512", 1.0)) < 0.05))
                 and bool(m.get("smollm3_no_think_zero_drift_ok"))
             )
             print(
