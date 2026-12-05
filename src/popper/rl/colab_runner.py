@@ -87,6 +87,7 @@ from popper.rl.prompts import (
     build_falsify_prompt,
     build_synthesis_prompt,
     format_chat_prompt,
+    format_syn_prompt,
 )
 
 REPO_ROOT = Path("/content/popper")
@@ -122,6 +123,31 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+_CLOSING_FENCE_EOS_CACHE: dict[int, list[int]] = {}
+
+
+def _closing_fence_eos_ids(tokenizer: Any) -> list[int]:
+    """Return token IDs representing a pure closing markdown code fence (```), cached per tokenizer."""
+    key = id(tokenizer)
+    cached = _CLOSING_FENCE_EOS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ids: list[int] = []
+    try:
+        vocab = tokenizer.get_vocab()
+        for tok_str, tid in vocab.items():
+            if "`" not in tok_str:
+                continue
+            dec = tokenizer.decode([int(tid)], skip_special_tokens=True)
+            if dec.strip() == "```":
+                ids.append(int(tid))
+    except Exception:
+        pass
+    ids = sorted(set(ids))
+    _CLOSING_FENCE_EOS_CACHE[key] = ids
+    return ids
+
+
 def _batch_generate(
     model: Any,
     tokenizer: Any,
@@ -133,10 +159,11 @@ def _batch_generate(
     batch_size: int = 128,
     stop_strings: list[str] | None = None,
     stop_on_code_fence: bool = False,
+    extra_eos_token_ids: Sequence[int] | None = None,
 ) -> tuple[list[str], list[int], list[list[int]], list[list[int]]]:
     """Batched generation returning `(texts, lengths, prompt_id_lists, completion_id_lists)`.
 
-    Preserves the exact EOS token in `completion_id_lists` (even when `pad_token_id == eos_token_id`)
+    Preserves the exact EOS/stop token in `completion_id_lists` (even when `pad_token_id == eos_token_id`)
     so downstream log-prob scoring has zero text re-tokenization, zero EOS stripping, and zero BPE drift.
     """
     import torch
@@ -152,6 +179,9 @@ def _batch_generate(
         eos_set = {int(raw_eos)}
     else:
         eos_set = set()
+    if extra_eos_token_ids:
+        eos_set.update(int(x) for x in extra_eos_token_ids if x is not None)
+    gen_eos_arg: int | list[int] | None = sorted(eos_set) if len(eos_set) > 1 else (next(iter(eos_set)) if eos_set else None)
     pad_id = tokenizer.pad_token_id
 
     n_prompts = len(prompts)
@@ -191,11 +221,13 @@ def _batch_generate(
             bsz = int(input_ids.shape[0])
             if len(self._done) != bsz:
                 self._done = [False] * bsz
+            # Single GPU->CPU sync for the whole batch instead of bsz individual syncs
+            rows = input_ids[:, self._start_len :].detach().cpu().tolist()
             all_done = True
             for bi in range(bsz):
                 if self._done[bi]:
                     continue
-                seq = input_ids[bi, self._start_len :].tolist()
+                seq = rows[bi]
                 if any(tid in self._eos_ids for tid in seq):
                     self._done[bi] = True
                     continue
@@ -225,7 +257,7 @@ def _batch_generate(
                         "max_new_tokens": max_new_tokens,
                         "do_sample": temperature > 0.0,
                         "pad_token_id": tokenizer.pad_token_id,
-                        "eos_token_id": tokenizer.eos_token_id,
+                        "eos_token_id": gen_eos_arg,
                         "use_cache": True,
                     }
                     if temperature > 0.0:
@@ -548,10 +580,11 @@ def _measure_probe_kl(
             model,
             tokenizer,
             probe_prompts,
-            max_new_tokens=256,
+            max_new_tokens=192,
             temperature=0.7,
             top_p=0.95,
             batch_size=min(32, max(1, gen_batch_size)),
+            extra_eos_token_ids=_closing_fence_eos_ids(tokenizer),
         )
         target_dev = next(model.parameters()).device
         with _ref_model_context(ref_model, target_dev) as active_ref:
@@ -586,17 +619,19 @@ def _measure_probe_kl(
     return total_kl / max(total_toks, 1.0)
 
 
-def _select_stratified_mid60_indices(specs: Sequence[SpecItem], per_family: int = 12) -> list[int]:
-    """Select exact 60 stratified indices (12 per family across 5 families) for fast mid-run evals."""
+def _select_stratified_indices(specs: Sequence[SpecItem], per_family: int = 12) -> list[int]:
+    """Select exact `per_family * 5` stratified indices across all 5 Z3Spec families."""
     families = sorted({s.family for s in specs})
-    if len(specs) >= 180 and len(families) == 5:
-        stride_idx = list(range(0, 180, 3))
-        fam_counts: dict[str, int] = {}
-        for idx in stride_idx:
-            fam = specs[idx].family
-            fam_counts[fam] = fam_counts.get(fam, 0) + 1
-        if len(stride_idx) == per_family * 5 and all(v == per_family for v in fam_counts.values()):
-            return stride_idx
+    if len(families) == 5:
+        stride = len(specs) // (per_family * 5) if (per_family * 5) > 0 else 0
+        if stride >= 2 and len(specs) >= stride * per_family * 5:
+            stride_idx = [i * stride for i in range(per_family * 5)]
+            fam_counts: dict[str, int] = {}
+            for idx in stride_idx:
+                fam = specs[idx].family
+                fam_counts[fam] = fam_counts.get(fam, 0) + 1
+            if len(stride_idx) == per_family * 5 and all(v == per_family for v in fam_counts.values()):
+                return stride_idx
     chosen: list[int] = []
     counts: dict[str, int] = {}
     for idx, s in enumerate(specs):
@@ -605,6 +640,11 @@ def _select_stratified_mid60_indices(specs: Sequence[SpecItem], per_family: int 
             chosen.append(idx)
             counts[s.family] = c + 1
     return chosen
+
+
+def _select_stratified_mid60_indices(specs: Sequence[SpecItem], per_family: int = 12) -> list[int]:
+    """Select exact 60 stratified indices (12 per family across 5 families) for fast mid-run evals."""
+    return _select_stratified_indices(specs, per_family=per_family)
 
 
 def _compute_mid60_slice_metrics(
@@ -725,27 +765,32 @@ def _eval_z3spec_checkpoint(
     n_ref_samples: int = 16,
     max_new_tokens: int = 320,
     gen_batch_size: int = 256,
+    ref_gen_batch_size: int | None = None,
     include_extra_bands: dict[str, Sequence[MutantItem]] | None = None,
     include_joint_exec: bool = False,
     guard: WallClockGuard | None = None,
 ) -> dict[str, Any]:
     """Run batched offline-style evaluation on Z3Spec ID/OOD + Falsify (+ optional bands/T_exec)."""
     t0 = time.perf_counter()
+    closing_eos = _closing_fence_eos_ids(tokenizer)
+    syn_max_new = min(int(max_new_tokens), 224)
+    ref_max_new = min(int(max_new_tokens), 288)
+    ref_bs = int(ref_gen_batch_size) if ref_gen_batch_size is not None else int(gen_batch_size)
 
     def _run_syn(specs: Sequence[SpecItem]) -> dict[str, Any]:
         prompts = []
         for s in specs:
-            p = format_chat_prompt(tokenizer, build_synthesis_prompt(s), model_id)
+            p = format_syn_prompt(tokenizer, s, model_id)
             prompts.extend([p] * n_syn_samples)
         outs, _, _, _ = _batch_generate(
             model,
             tokenizer,
             prompts,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=syn_max_new,
             temperature=0.7,
             top_p=0.95,
             batch_size=gen_batch_size,
-            stop_on_code_fence=True,
+            extra_eos_token_ids=closing_eos,
         )
         grouped = [outs[i * n_syn_samples : (i + 1) * n_syn_samples] for i in range(len(specs))]
         return evaluate_z3spec_synthesis_completions(specs, grouped, ks=(1, 4, 16, 32))
@@ -760,10 +805,10 @@ def _eval_z3spec_checkpoint(
             model,
             tokenizer,
             prompts,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=ref_max_new,
             temperature=0.7,
             top_p=0.95,
-            batch_size=gen_batch_size,
+            batch_size=ref_bs,
             stop_strings=["</answer>"],
         )
         grouped = [outs[i * n_samp : (i + 1) * n_samp] for i in range(len(muts))]
@@ -833,9 +878,9 @@ def _eval_z3spec_checkpoint(
             model,
             tokenizer,
             exec_prompts,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=ref_max_new,
             temperature=0.0,
-            batch_size=gen_batch_size,
+            batch_size=ref_bs,
             stop_strings=["</answer>"],
         )
         hits = [
@@ -1193,13 +1238,20 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         print(f"[popper] Certified {len(train_mut_pool)} training mutants in band={epsilon_band}")
     train_spec_map = {s.spec_id: s for s in splits["train_all"]}
 
-    # Stratified 60-item subset (exact 12 per family across all 5 families) for fast intermediate evals
+    # Stratified 60-item (12/family) & 100-item (20/family) subsets for fast mid-run & L4 N=32 evals
     id_mid_idx = _select_stratified_mid60_indices(id_specs, per_family=12)
     ood_mid_idx = _select_stratified_mid60_indices(ood_specs, per_family=12)
     id_specs_mid60 = [id_specs[i] for i in id_mid_idx]
     ood_specs_mid60 = [ood_specs[i] for i in ood_mid_idx]
     id_mid_spec_ids = {s.spec_id for s in id_specs_mid60}
     id_muts_mid60 = [m for m in mut_narrow_id if m.spec_id in id_mid_spec_ids]
+
+    id_strat100_idx = _select_stratified_indices(id_specs, per_family=20)
+    ood_strat100_idx = _select_stratified_indices(ood_specs, per_family=20)
+    id_specs_strat100 = [id_specs[i] for i in id_strat100_idx]
+    ood_specs_strat100 = [ood_specs[i] for i in ood_strat100_idx]
+    id_strat100_spec_ids = {s.spec_id for s in id_specs_strat100}
+    id_muts_strat100 = [m for m in mut_narrow_id if m.spec_id in id_strat100_spec_ids]
 
     # Load PyRefute-600 if needed
     pyrefute_path = REPO_ROOT / "src" / "popper" / "data" / "pyrefute_600.json"
@@ -1216,6 +1268,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     # Hardware-native bf16 check: sm_80+ ONLY (Ampere A100, Ada L4, Hopper H100, Blackwell G4).
     # PyTorch 2.x returns is_bf16_supported()==True on Turing T4 (sm_75) via slow software emulation!
     use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
+    if use_bf16:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     if arm != "base_eval" and (not use_lora) and (not use_bf16):
         if cfg.get("allow_t4_lora_fallback", False):
             print(
@@ -1241,26 +1296,37 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         # 3B-4B models fit comfortably at gen_bs=48 / eval_gen_bs=64 with OOM backoff safety.
         gen_bs = min(gen_bs, 64 if is_small_model else 48)
         eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
+        ref_eval_gen_bs = min(eval_gen_bs, 64 if is_small_model else 32)
         default_micro_bs = 4
+        logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
-        # L4 (24 GB, bf16): 1.5B fits full 128 rollout batch in ONE pass (~9 GB) & 256 eval;
-        # 3B fits 64 rollout / 192 eval (with automatic OOM backoff in _batch_generate).
+        # L4 (24 GB, bf16): 1.5B fits full 128 rollout batch in ONE pass & 256 syn / 128 ref eval;
+        # micro_bs=12 with chunk_tokens=64 keeps peak VRAM ~10.5 GB while cutting step backward passes!
         gen_bs = min(gen_bs, 128 if is_small_model else 64)
         eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 192)
-        default_micro_bs = 8
+        ref_eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 96)
+        default_micro_bs = 12 if is_small_model else 8
+        logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
         # A100-40GB: 128 rollout / 256 eval fits easily for both 1.5B and 3B-4B
         gen_bs = min(gen_bs, 128)
         eval_gen_bs = min(eval_gen_bs, 256)
+        ref_eval_gen_bs = min(eval_gen_bs, 256)
         default_micro_bs = 8 if not is_small_model else 16
+        logprob_chunk_tokens = 128
     else:
+        ref_eval_gen_bs = eval_gen_bs
         default_micro_bs = 16
+        logprob_chunk_tokens = 128
     micro_bs = int(cfg.get("micro_bs", default_micro_bs))
     sft_bs = int(cfg.get("sft_bs", micro_bs))
     probe_gen_bs = min(32, gen_bs)
+    closing_eos_ids = _closing_fence_eos_ids(tokenizer)
     print(
         f"[popper] Hardware profile: vram={vram_gb:.1f}GB bf16={use_bf16} use_lora={use_lora} "
-        f"micro_bs={micro_bs} sft_bs={sft_bs} gen_bs={gen_bs} eval_gen_bs={eval_gen_bs}"
+        f"micro_bs={micro_bs} sft_bs={sft_bs} gen_bs={gen_bs} eval_gen_bs={eval_gen_bs} "
+        f"ref_eval_bs={ref_eval_gen_bs} fence_eos={len(closing_eos_ids)}",
+        flush=True,
     )
 
     resume_model_dir = (resume_from / "model") if (resume_from is not None and (resume_from / "model").is_dir()) else None
@@ -1324,35 +1390,36 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
     # Fixed 48-prompt probe set for true on-policy reverse KL D_KL(pi_t || pi_0)
     probe_specs = id_specs[:48]
-    probe_prompts = [format_chat_prompt(tokenizer, build_synthesis_prompt(s), model_id) for s in probe_specs]
+    probe_prompts = [format_syn_prompt(tokenizer, s, model_id) for s in probe_specs]
 
     trajectory: dict[str, Any] = {}
     step_logs: list[dict[str, Any]] = []
 
-    # Hardware-calibrated eval reserve so L4/T4 NEVER overrun Colab's 2700s execution timeout!
+    # Hardware-calibrated eval reserve so L4/T4 NEVER overrun Colab's 2700s execution timeout,
+    # while ALWAYS preserving exact unbiased pass@32 (N=32) across all 3 tiers!
     if vram_gb >= 36.0:
-        eval_reserve_sec = 420.0
-        full32_thresh_sec = 420.0
-        full16_thresh_sec = 200.0
+        eval_reserve_sec = 360.0
+        full32_thresh_sec = 360.0
+        strat100_thresh_sec = 180.0
     elif is_small_model:
-        eval_reserve_sec = 660.0
-        full32_thresh_sec = 600.0
-        full16_thresh_sec = 260.0
+        eval_reserve_sec = 520.0
+        full32_thresh_sec = 820.0
+        strat100_thresh_sec = 380.0
     else:
-        eval_reserve_sec = 900.0
-        full32_thresh_sec = 840.0
-        full16_thresh_sec = 380.0
+        eval_reserve_sec = 780.0
+        full32_thresh_sec = 960.0
+        strat100_thresh_sec = 480.0
 
     def _run_guarded_final_eval(include_extra: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Run final Z3Spec eval, shrinking cleanly by hardware tier to guarantee zero timeouts."""
+        """Run final Z3Spec eval, keeping exact pass@32 (N=32) across full200 / strat100 / mid60 tiers."""
         rem = guard.remaining_sec
         extra_bands = (
             {"coarse": mut_coarse_id, "ultra_thin": mut_ultra_id}
             if (include_extra and rem >= full32_thresh_sec + 180.0)
             else None
         )
-        if rem < full16_thresh_sec:
-            print(f"[popper] WallClockGuard ({rem:.0f}s left): shrinking final_eval to mid60 fast mode", flush=True)
+        if rem < strat100_thresh_sec:
+            print(f"[popper] WallClockGuard ({rem:.0f}s left): final_eval using mid60 N=32/8 mode", flush=True)
             z3_res = _eval_z3spec_checkpoint(
                 model,
                 tokenizer,
@@ -1360,33 +1427,45 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 id_specs_mid60,
                 ood_specs_mid60,
                 id_muts_mid60,
-                n_syn_samples=16,
+                n_syn_samples=32,
                 n_ref_samples=8,
                 max_new_tokens=max_completion_tokens,
                 gen_batch_size=eval_gen_bs,
+                ref_gen_batch_size=ref_eval_gen_bs,
                 include_extra_bands=None,
                 include_joint_exec=False,
                 guard=guard,
             )
-            meta = {"final_eval_shrunk": True, "final_eval_mode": "mid60_fast"}
+            meta = {
+                "final_eval_shrunk": True,
+                "final_eval_mode": "mid60_n32",
+                "eval_id_indices": id_mid_idx,
+                "eval_ood_indices": ood_mid_idx,
+            }
         elif rem < full32_thresh_sec:
-            print(f"[popper] WallClockGuard ({rem:.0f}s left): shrinking final_eval to full200 N=16/8", flush=True)
+            print(f"[popper] WallClockGuard ({rem:.0f}s left): final_eval using strat100 N=32/16 mode", flush=True)
             z3_res = _eval_z3spec_checkpoint(
                 model,
                 tokenizer,
                 model_id,
-                id_specs,
-                ood_specs,
-                mut_narrow_id,
-                n_syn_samples=16,
-                n_ref_samples=8,
+                id_specs_strat100,
+                ood_specs_strat100,
+                id_muts_strat100,
+                n_syn_samples=32,
+                n_ref_samples=16,
                 max_new_tokens=max_completion_tokens,
                 gen_batch_size=eval_gen_bs,
+                ref_gen_batch_size=ref_eval_gen_bs,
                 include_extra_bands=None,
                 include_joint_exec=True,
                 guard=guard,
             )
-            meta = {"final_eval_shrunk": True, "final_eval_mode": "full200_n16"}
+            meta = {
+                "final_eval_shrunk": True,
+                "final_eval_mode": "strat100_n32",
+                "eval_id_indices": id_strat100_idx,
+                "eval_ood_indices": ood_strat100_idx,
+            }
         else:
             z3_res = _eval_z3spec_checkpoint(
                 model,
@@ -1399,6 +1478,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 n_ref_samples=16,
                 max_new_tokens=max_completion_tokens,
                 gen_batch_size=eval_gen_bs,
+                ref_gen_batch_size=ref_eval_gen_bs,
                 include_extra_bands=extra_bands,
                 include_joint_exec=True,
                 guard=guard,
@@ -1646,6 +1726,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         print(f"[popper] PyRefute-600 train pool: total={len(pr_train_all)}, with_mutants={len(pr_train_muts)}")
 
     completed_steps = start_step
+    syn_ver_cache: dict[tuple[str, str], Any] = {}
+    wit_ver_cache: dict[tuple[str, str], bool] = {}
     for step in range(start_step + 1, steps + 1):
         if guard.should_stop(reserve_sec=eval_reserve_sec):
             print(f"[popper] Wall-clock guard triggered at step {step-1} (elapsed={guard.elapsed_sec:.1f}s, reserve={eval_reserve_sec:.0f}s)", flush=True)
@@ -1687,7 +1769,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             if arm in ("forward_only", "nopo", "spurious_reward"):
                 for _ in range(batch_prompts):
                     s = rng_train.choice(splits["train_all"])
-                    batch_items.append(("syn", format_chat_prompt(tokenizer, build_synthesis_prompt(s), model_id), s))
+                    batch_items.append(("syn", format_syn_prompt(tokenizer, s, model_id), s))
             elif arm == "falsify_only":
                 for _ in range(batch_prompts):
                     m = rng_train.choice(train_mut_pool)
@@ -1704,7 +1786,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 # Strict spec-disjointness: train_syn ONLY for syn, train_ref ONLY for ref!
                 for _ in range(n_half):
                     s = rng_train.choice(splits["train_syn"])
-                    batch_items.append(("syn", format_chat_prompt(tokenizer, build_synthesis_prompt(s), model_id), s))
+                    batch_items.append(("syn", format_syn_prompt(tokenizer, s, model_id), s))
                 for _ in range(batch_prompts - n_half):
                     m = rng_train.choice(train_mut_pool)
                     s = train_spec_map[m.spec_id]
@@ -1713,7 +1795,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 n_half = batch_prompts // 2
                 for _ in range(n_half):
                     s = rng_train.choice(splits["train_syn"])
-                    batch_items.append(("syn", format_chat_prompt(tokenizer, build_synthesis_prompt(s), model_id), s))
+                    batch_items.append(("syn", format_syn_prompt(tokenizer, s, model_id), s))
                 for bi in range(batch_prompts - n_half):
                     m = rng_train.choice(train_mut_pool)
                     s = train_spec_map[m.spec_id]
@@ -1722,21 +1804,63 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             else:
                 raise ValueError(f"Unknown arm: {arm}")
 
-        # Rollout G completions per prompt returning exact raw token IDs (zero EOS stripping / zero BPE drift)
+        # Rollout G completions per prompt grouped by task kind so EVERY task gets its optimal
+        # GPU-native stop condition & prompt-length packing (zero cross-task left-padding waste!).
         t_gen0 = time.perf_counter()
         prompts_rep = [p for _, p, _ in batch_items for _ in range(group_size)]
-        rollout_stops = ["</answer>"] if all(tt in ("ref", "exec", "pr_ref") for tt, _, _ in batch_items) else None
-        rollout_code_fence = all(tt in ("syn", "pr_syn") for tt, _, _ in batch_items)
-        completions, comp_lens, prompt_ids_rep, comp_ids_rep = _batch_generate(
-            model,
-            tokenizer,
-            prompts_rep,
-            max_new_tokens=max_completion_tokens,
-            temperature=0.8,
-            top_p=0.95,
-            batch_size=gen_bs,
-            stop_strings=rollout_stops,
-            stop_on_code_fence=rollout_code_fence,
+        n_rep = len(prompts_rep)
+        completions: list[str] = [""] * n_rep
+        comp_lens: list[int] = [0] * n_rep
+        prompt_ids_rep: list[list[int]] = [[] for _ in range(n_rep)]
+        comp_ids_rep: list[list[int]] = [[] for _ in range(n_rep)]
+
+        syn_indices = [i for i in range(n_rep) if batch_items[i // group_size][0] == "syn"]
+        ans_indices = [i for i in range(n_rep) if batch_items[i // group_size][0] in ("ref", "exec", "pr_ref")]
+        other_indices = [i for i in range(n_rep) if batch_items[i // group_size][0] not in ("syn", "ref", "exec", "pr_ref")]
+
+        def _fill_rollout(
+            idxs: list[int],
+            *,
+            max_new: int,
+            stops: list[str] | None = None,
+            fence_stop: bool = False,
+            extra_eos: Sequence[int] | None = None,
+        ) -> None:
+            if not idxs:
+                return
+            sub_p = [prompts_rep[k] for k in idxs]
+            sub_c, sub_l, sub_pi, sub_ci = _batch_generate(
+                model,
+                tokenizer,
+                sub_p,
+                max_new_tokens=max_new,
+                temperature=0.8,
+                top_p=0.95,
+                batch_size=gen_bs,
+                stop_strings=stops,
+                stop_on_code_fence=fence_stop,
+                extra_eos_token_ids=extra_eos,
+            )
+            for pos, orig_i in enumerate(idxs):
+                completions[orig_i] = sub_c[pos]
+                comp_lens[orig_i] = sub_l[pos]
+                prompt_ids_rep[orig_i] = sub_pi[pos]
+                comp_ids_rep[orig_i] = sub_ci[pos]
+
+        _fill_rollout(
+            syn_indices,
+            max_new=min(max_completion_tokens, 224),
+            extra_eos=closing_eos_ids,
+        )
+        _fill_rollout(
+            ans_indices,
+            max_new=min(max_completion_tokens, 288),
+            stops=["</answer>"],
+        )
+        _fill_rollout(
+            other_indices,
+            max_new=max_completion_tokens,
+            fence_stop=True,
         )
         gen_sec = round(time.perf_counter() - t_gen0, 2)
         t_ver0 = time.perf_counter()
@@ -1768,14 +1892,24 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                     h_byte = hashlib.sha256(comp.strip().encode("utf-8")).digest()[0]
                     rewards.append(1.0 if (h_byte % 2 == 0) else 0.0)
                 elif ttype == "syn":
-                    vr = verify_synthesis(meta, comp)
+                    code_key = (meta.spec_id, extract_python_code(comp).strip())
+                    vr = syn_ver_cache.get(code_key)
+                    if vr is None:
+                        vr = verify_synthesis(meta, comp)
+                        if len(syn_ver_cache) < 10000:
+                            syn_ver_cache[code_key] = vr
                     n_syn_checks += 1
                     if vr.used_fallback:
                         n_syn_fallbacks += 1
                     rewards.append(1.0 if vr.passed else 0.0)
                 elif ttype == "ref":
                     s, m = meta
-                    ok, _ = verify_witness(s, m.mutant_code, comp)
+                    w_key = (m.mutant_id, comp.strip())
+                    ok = wit_ver_cache.get(w_key)
+                    if ok is None:
+                        ok, _ = verify_witness(s, m.mutant_code, comp)
+                        if len(wit_ver_cache) < 10000:
+                            wit_ver_cache[w_key] = bool(ok)
                     rewards.append(1.0 if ok else 0.0)
                 elif ttype == "exec":
                     s, m, x0 = meta
@@ -1840,6 +1974,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 prompt_id_lists=p_ids_mb,
                 completion_id_lists=c_ids_mb,
                 requires_grad=True,
+                chunk_tokens=logprob_chunk_tokens,
                 compute_entropy=log_this_step,
             )
             if log_this_step:
@@ -1916,8 +2051,17 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 flush=True,
             )
 
-        # P0-G5 Fast Mid-60 Intermediate Trajectory Envelope Checkpoint Evaluation (~60s each!)
-        if step in eval_steps and step < steps and guard.remaining_sec >= (eval_reserve_sec + 180.0):
+        # P0-G5 Fast Mid-60 Intermediate Trajectory Envelope Checkpoint Evaluation
+        # On A100/G4/H100 (vram >= 36GB): run ALL eval_steps {20, 40, 50, 75}.
+        # On L4 (vram < 36GB): always run step==50 (equal-6,400-forward-rollout P0-G5 control),
+        # and only run extra intermediate steps when >= 1650s remain so 100 steps complete in 1 burst!
+        should_run_mid_ckpt = (
+            step in eval_steps
+            and step < steps
+            and guard.remaining_sec >= (eval_reserve_sec + 220.0)
+            and (vram_gb >= 36.0 or step == 50 or guard.remaining_sec >= 1650.0)
+        )
+        if should_run_mid_ckpt:
             kl_t = _measure_probe_kl(
                 model,
                 ref_model,
@@ -1938,6 +2082,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 n_ref_samples=8,
                 max_new_tokens=max_completion_tokens,
                 gen_batch_size=eval_gen_bs,
+                ref_gen_batch_size=ref_eval_gen_bs,
             )
             trajectory[str(step)] = {
                 "step": step,
@@ -1976,25 +2121,49 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         )
 
     # 6. Final Full Checkpoint Evaluation (step == completed_steps), guarded by WallClockGuard
-    kl_final = _measure_probe_kl(
-        model,
-        ref_model,
-        use_lora,
-        tokenizer,
-        probe_prompts,
-        micro_bs=micro_bs,
-        gen_batch_size=probe_gen_bs,
-    )
-    z3_final, final_eval_meta = _run_guarded_final_eval(
-        include_extra=arm in ("falsify_only", "popperian_dual", "forward_only")
-    )
-    mid60_metrics = _compute_mid60_slice_metrics(z3_final, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
-    trajectory[str(completed_steps)] = {
-        "step": completed_steps,
-        "kl_from_base": round(kl_final, 5),
-        **mid60_metrics,
-        **z3_final,
-    }
+    existing_traj = trajectory.get(str(completed_steps))
+    if (
+        isinstance(existing_traj, dict)
+        and "z3_id_syn" in existing_traj
+        and guard.remaining_sec < strat100_thresh_sec
+    ):
+        print(
+            f"[popper] WallClockGuard ({guard.remaining_sec:.0f}s left): reusing CKPT@{completed_steps} mid60 N=32 eval",
+            flush=True,
+        )
+        kl_final = float(existing_traj.get("kl_from_base", 0.0))
+        z3_final = {
+            "z3_id_syn": existing_traj["z3_id_syn"],
+            "z3_ood_syn": existing_traj["z3_ood_syn"],
+            "z3_id_ref_narrow": existing_traj["z3_id_ref_narrow"],
+            "eval_seconds": existing_traj.get("eval_seconds", 0.0),
+        }
+        final_eval_meta = {
+            "final_eval_shrunk": True,
+            "final_eval_mode": "mid60_n32_reused",
+            "eval_id_indices": id_mid_idx,
+            "eval_ood_indices": ood_mid_idx,
+        }
+    else:
+        kl_final = _measure_probe_kl(
+            model,
+            ref_model,
+            use_lora,
+            tokenizer,
+            probe_prompts,
+            micro_bs=micro_bs,
+            gen_batch_size=probe_gen_bs,
+        )
+        z3_final, final_eval_meta = _run_guarded_final_eval(
+            include_extra=arm in ("falsify_only", "popperian_dual", "forward_only")
+        )
+        mid60_metrics = _compute_mid60_slice_metrics(z3_final, id_mid_idx, ood_mid_idx, id_specs, mut_narrow_id)
+        trajectory[str(completed_steps)] = {
+            "step": completed_steps,
+            "kl_from_base": round(kl_final, 5),
+            **mid60_metrics,
+            **z3_final,
+        }
 
     out_path = MANIFEST_DIR / f"{run_id}.json"
     # Pre-OOD atomic checkpoint manifest so trained Z3Spec + trajectory + KL are never lost!

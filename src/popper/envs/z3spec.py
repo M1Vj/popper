@@ -794,7 +794,7 @@ _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IG
 
 
 def extract_python_code(text: str) -> str:
-    """Extract Python code block from an LLM completion."""
+    """Extract Python code block from an LLM completion (supports prefilled & fenced outputs)."""
     matches = _CODE_BLOCK_RE.findall(text)
     if matches:
         # Prefer the last python block containing `def `
@@ -802,11 +802,17 @@ def extract_python_code(text: str) -> str:
             if "def " in block:
                 return block.strip()
         return matches[-1].strip()
-    # Fallback: find from first `def ` onward
+    # Fallback (handles assistant-prefilled completions that end with trailing ```):
     idx = text.find("def ")
     if idx != -1:
-        return text[idx:].strip()
-    return text.strip()
+        tail = text[idx:]
+        if "```" in tail:
+            tail = tail.split("```", 1)[0]
+        return tail.strip()
+    cleaned = re.sub(r"^\s*```(?:python|py)?\s*\n", "", text, flags=re.IGNORECASE)
+    if "```" in cleaned:
+        cleaned = cleaned.split("```", 1)[0]
+    return cleaned.strip()
 
 
 def extract_witness_tuple(text: str, param_names: Sequence[str]) -> tuple[int, ...] | None:

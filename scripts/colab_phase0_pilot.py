@@ -67,6 +67,8 @@ def _batch_generate_sdpa(
     temperature: float = 0.7,
     top_p: float = 0.95,
     batch_size: int = 32,
+    stop_strings: list[str] | None = None,
+    extra_eos_token_ids: list[int] | None = None,
 ) -> tuple[list[str], list[int], float]:
     import torch
 
@@ -74,10 +76,22 @@ def _batch_generate_sdpa(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
+    raw_eos = tokenizer.eos_token_id
+    if isinstance(raw_eos, (list, tuple, set)):
+        eos_set = {int(x) for x in raw_eos if x is not None}
+    elif raw_eos is not None:
+        eos_set = {int(raw_eos)}
+    else:
+        eos_set = set()
+    if extra_eos_token_ids:
+        eos_set.update(int(x) for x in extra_eos_token_ids if x is not None)
+    gen_eos_arg: int | list[int] | None = sorted(eos_set) if len(eos_set) > 1 else (next(iter(eos_set)) if eos_set else None)
+
     outputs_text: list[str] = []
     gen_lens: list[int] = []
     t0 = time.perf_counter()
     model.eval()
+    use_stop_strings = bool(stop_strings)
     with torch.inference_mode():
         for i in range(0, len(prompts), batch_size):
             chunk = prompts[i : i + batch_size]
@@ -90,19 +104,35 @@ def _batch_generate_sdpa(
                 "max_new_tokens": max_new_tokens,
                 "do_sample": do_sample,
                 "pad_token_id": tokenizer.pad_token_id,
-                "eos_token_id": tokenizer.eos_token_id,
+                "eos_token_id": gen_eos_arg,
                 "use_cache": True,
             }
             if do_sample:
                 gen_kwargs["temperature"] = temperature
                 gen_kwargs["top_p"] = top_p
-            out = model.generate(**enc, **gen_kwargs)
+            if use_stop_strings and stop_strings:
+                gen_kwargs["stop_strings"] = stop_strings
+                gen_kwargs["tokenizer"] = tokenizer
+            try:
+                out = model.generate(**enc, **gen_kwargs)
+            except TypeError:
+                gen_kwargs.pop("stop_strings", None)
+                gen_kwargs.pop("tokenizer", None)
+                use_stop_strings = False
+                out = model.generate(**enc, **gen_kwargs)
             new_tokens = out[:, prompt_len:]
             for row in new_tokens:
-                # Count non-pad tokens
-                n_tok = int((row != tokenizer.pad_token_id).sum().item())
-                gen_lens.append(n_tok)
-                outputs_text.append(tokenizer.decode(row, skip_special_tokens=True))
+                row_list = row.tolist()
+                end = len(row_list)
+                for pos, tid in enumerate(row_list):
+                    if tid in eos_set:
+                        end = pos + 1
+                        break
+                else:
+                    while end > 0 and row_list[end - 1] == tokenizer.pad_token_id:
+                        end -= 1
+                gen_lens.append(end)
+                outputs_text.append(tokenizer.decode(row_list[:end], skip_special_tokens=True))
     elapsed = time.perf_counter() - t0
     return outputs_text, gen_lens, elapsed
 
@@ -290,10 +320,12 @@ def main() -> int:
     from popper.analysis.manifest import write_verified_manifest
     from popper.envs.mutants import audit_blind_heuristic_leakage, generate_mutants_for_split
     from popper.envs.z3spec import generate_z3spec_splits, verify_synthesis, verify_witness
+    from popper.rl.colab_runner import _closing_fence_eos_ids
     from popper.rl.prompts import (
         build_falsify_prompt,
         build_synthesis_prompt,
         format_chat_prompt,
+        format_syn_prompt,
     )
 
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
@@ -359,15 +391,23 @@ def main() -> int:
 
     spec_map_id = {s.spec_id: s for s in splits["id_test"]}
     audit_muts = mut_narrow_id[:100]
+    closing_eos = _closing_fence_eos_ids(tok)
 
     # 3a. Blind-Spec Leakage Gate (hide S completely!)
-    eval_max_toks = 512
+    ref_max_toks = 320
+    syn_max_toks = 224
     blind_prompts = [
         format_chat_prompt(tok, build_falsify_prompt(spec_map_id[m.spec_id], m.mutant_code, blind_spec=True), model_id)
         for m in audit_muts
     ]
     blind_outs, blind_lens, blind_sec = _batch_generate_sdpa(
-        model, tok, blind_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
+        model,
+        tok,
+        blind_prompts,
+        max_new_tokens=ref_max_toks,
+        temperature=0.7,
+        batch_size=gen_bs,
+        stop_strings=["</answer>"],
     )
     blind_hits = [
         1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
@@ -382,7 +422,13 @@ def main() -> int:
         for m in audit_muts
     ]
     full_ref_outs, full_ref_lens, ref_sec = _batch_generate_sdpa(
-        model, tok, full_ref_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
+        model,
+        tok,
+        full_ref_prompts,
+        max_new_tokens=ref_max_toks,
+        temperature=0.7,
+        batch_size=gen_bs,
+        stop_strings=["</answer>"],
     )
     full_ref_hits = [
         1 if verify_witness(spec_map_id[m.spec_id], m.mutant_code, out)[0] else 0
@@ -392,9 +438,15 @@ def main() -> int:
 
     # 3c. Synthesis baseline + z3_fallback_rate (< 2% gate) + truncation (< 5% gate)
     syn_specs = splits["id_test"][:100]
-    syn_prompts = [format_chat_prompt(tok, build_synthesis_prompt(s), model_id) for s in syn_specs]
+    syn_prompts = [format_syn_prompt(tok, s, model_id) for s in syn_specs]
     syn_outs, syn_lens, syn_sec = _batch_generate_sdpa(
-        model, tok, syn_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
+        model,
+        tok,
+        syn_prompts,
+        max_new_tokens=syn_max_toks,
+        temperature=0.7,
+        batch_size=gen_bs,
+        extra_eos_token_ids=closing_eos,
     )
     syn_verdicts = []
     syn_fallbacks = []
@@ -403,7 +455,10 @@ def main() -> int:
         syn_verdicts.append(1 if vr.passed else 0)
         syn_fallbacks.append(1 if vr.used_fallback else 0)
     z3_fb_rate = float(np.mean(syn_fallbacks))
-    trunc_rate = float(np.mean([1 if l >= (eval_max_toks - 4) else 0 for l in (syn_lens + full_ref_lens)]))
+    trunc_flags = [1 if l >= (syn_max_toks - 4) else 0 for l in syn_lens] + [
+        1 if l >= (ref_max_toks - 4) else 0 for l in full_ref_lens
+    ]
+    trunc_rate = float(np.mean(trunc_flags))
     print(
         f"[phase0] Base pi_0 Synthesis pass@1={np.mean(syn_verdicts):.4f}, "
         f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} (gate < 0.05) in {syn_sec:.1f}s",
@@ -412,9 +467,15 @@ def main() -> int:
 
     # 3d. OOD Synthesis baseline check (n=100)
     ood_specs = splits["ood_test"][:100]
-    ood_prompts = [format_chat_prompt(tok, build_synthesis_prompt(s), model_id) for s in ood_specs]
+    ood_prompts = [format_syn_prompt(tok, s, model_id) for s in ood_specs]
     ood_outs, ood_lens, ood_sec = _batch_generate_sdpa(
-        model, tok, ood_prompts, max_new_tokens=eval_max_toks, temperature=0.7, batch_size=gen_bs
+        model,
+        tok,
+        ood_prompts,
+        max_new_tokens=syn_max_toks,
+        temperature=0.7,
+        batch_size=gen_bs,
+        extra_eos_token_ids=closing_eos,
     )
     ood_verdicts = [1 if verify_synthesis(s, out).passed else 0 for s, out in zip(ood_specs, ood_outs)]
     print(f"[phase0] Base pi_0 OOD Synthesis pass@1={np.mean(ood_verdicts):.4f} in {ood_sec:.1f}s", flush=True)
@@ -459,11 +520,17 @@ def main() -> int:
         batch_specs = splits["train_syn"][step_i * pilot_bp : (step_i + 1) * pilot_bp]
         prompts_rep = []
         for s in batch_specs:
-            p = format_chat_prompt(tok, build_synthesis_prompt(s), model_id)
+            p = format_syn_prompt(tok, s, model_id)
             prompts_rep.extend([p] * pilot_g)
         model.eval()
         comps, _, p_id_lists, c_id_lists = runner_batch_generate(
-            model, tok, prompts_rep, max_new_tokens=eval_max_toks, temperature=0.8, batch_size=gen_bs
+            model,
+            tok,
+            prompts_rep,
+            max_new_tokens=syn_max_toks,
+            temperature=0.8,
+            batch_size=gen_bs,
+            extra_eos_token_ids=closing_eos,
         )
         rewards = []
         for idx_c, comp in enumerate(comps):
@@ -483,9 +550,13 @@ def main() -> int:
             if float(mb_adv.abs().max().item()) < 1e-8:
                 continue
             tok_lp, mask, _ = runner_compute_token_logprobs(
-                model, tok, mb_p_ids, mb_c_ids, requires_grad=True
+                model,
+                tok,
+                prompt_id_lists=mb_p_ids,
+                completion_id_lists=mb_c_ids,
+                requires_grad=True,
             )
-            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, eval_max_toks) / float(n_mbs)
+            loss = torch_dr_grpo_step_loss(tok_lp, tok_lp.detach(), mb_adv, mask, syn_max_toks) / float(n_mbs)
             loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()

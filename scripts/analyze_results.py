@@ -60,6 +60,53 @@ def _group_runs(manifests: dict[str, dict[str, Any]], prefix: str) -> list[dict[
     )
 
 
+def _align_counts_to_indices(
+    run: dict[str, Any],
+    outcome_key: str,
+    target_indices: list[int],
+) -> tuple[list[int], int] | None:
+    """Extract per-item counts aligned to `target_indices` across full200/strat100/mid60 manifests."""
+    counts = run.get("per_item_outcomes", {}).get(outcome_key)
+    if not counts:
+        return None
+    final_z3 = run.get("metrics", {}).get("final_z3", {})
+    if outcome_key == "z3_id_syn_counts":
+        n_samp = int(final_z3.get("z3_id_syn", {}).get("n_samples", 32))
+        run_idx = run.get("metrics", {}).get("eval_id_indices")
+    elif outcome_key == "z3_ood_syn_counts":
+        n_samp = int(final_z3.get("z3_ood_syn", {}).get("n_samples", 32))
+        run_idx = run.get("metrics", {}).get("eval_ood_indices")
+    else:
+        n_samp = int(final_z3.get("z3_id_ref_narrow", {}).get("n_samples", 16))
+        run_idx = run.get("metrics", {}).get("eval_id_indices")
+
+    if run_idx is None:
+        if len(counts) == len(target_indices) and target_indices == list(range(len(counts))):
+            return list(counts), n_samp
+        if max(target_indices, default=-1) < len(counts):
+            return [counts[i] for i in target_indices], n_samp
+        return None
+
+    idx_to_val = {int(orig_i): int(val) for orig_i, val in zip(run_idx, counts)}
+    if all(i in idx_to_val for i in target_indices):
+        return [idx_to_val[i] for i in target_indices], n_samp
+    return None
+
+
+def _common_eval_indices(runs: list[dict[str, Any]], outcome_key: str) -> list[int]:
+    """Find the largest common evaluation index list shared by all runs."""
+    idx_key = "eval_ood_indices" if outcome_key == "z3_ood_syn_counts" else "eval_id_indices"
+    common: set[int] | None = None
+    for r in runs:
+        counts = r.get("per_item_outcomes", {}).get(outcome_key)
+        if not counts:
+            return []
+        r_idx = r.get("metrics", {}).get(idx_key)
+        cur = set(int(i) for i in r_idx) if r_idx is not None else set(range(len(counts)))
+        common = cur if common is None else (common & cur)
+    return sorted(common) if common else []
+
+
 def _paired_arm_contrast(
     runs_a: list[dict[str, Any]],
     runs_b: list[dict[str, Any]],
@@ -72,16 +119,27 @@ def _paired_arm_contrast(
     """Compute paired stratified bootstrap CI for mean(runs_a) - mean(runs_b) on per-item pass@k."""
     if not runs_a or not runs_b:
         return None
-    if any(outcome_key not in r.get("per_item_outcomes", {}) for r in runs_a):
-        return None
-    if any(outcome_key not in r.get("per_item_outcomes", {}) for r in runs_b):
+    common_idx = _common_eval_indices(runs_a + runs_b, outcome_key)
+    if not common_idx:
         return None
 
-    items_a = np.mean([_per_item_pass_at_k(r["per_item_outcomes"][outcome_key], n_samples, k) for r in runs_a], axis=0)
-    items_b = np.mean([_per_item_pass_at_k(r["per_item_outcomes"][outcome_key], n_samples, k) for r in runs_b], axis=0)
+    rows_a, rows_b = [], []
+    for r in runs_a:
+        al = _align_counts_to_indices(r, outcome_key, common_idx)
+        if al is None or al[1] < k:
+            return None
+        rows_a.append(_per_item_pass_at_k(al[0], al[1], k))
+    for r in runs_b:
+        al = _align_counts_to_indices(r, outcome_key, common_idx)
+        if al is None or al[1] < k:
+            return None
+        rows_b.append(_per_item_pass_at_k(al[0], al[1], k))
+
+    items_a = np.mean(rows_a, axis=0)
+    items_b = np.mean(rows_b, axis=0)
     if items_a.shape != items_b.shape or items_a.size == 0:
         return None
-    strata = [f"fam_{i % 5}" for i in range(int(items_a.size))] if stratified_5 else None
+    strata = [f"fam_{orig_i % 5}" for orig_i in common_idx] if stratified_5 else None
     return paired_bootstrap_diff(items_a, items_b, strata=strata).to_dict()
 
 
@@ -159,38 +217,38 @@ def _summarize_arm(runs: list[dict[str, Any]], base: dict[str, Any] | None) -> d
             pub_summary[pk] = _mean_sd(vals)
     summary["public_ood"] = pub_summary
 
-    # Paired bootstrap vs base pi_0 + NFL 2610.39295 diagnostic
+    # Paired bootstrap vs base pi_0 + NFL 2610.39295 diagnostic (aligned across full200/strat100/mid60!)
     if base is not None:
-        base_id_c = base["per_item_outcomes"]["z3_id_syn_counts"]
-        base_ood_c = base["per_item_outcomes"]["z3_ood_syn_counts"]
-        base_ref_c = base["per_item_outcomes"]["z3_id_ref_narrow_counts"]
+        id_common = _common_eval_indices([base, *runs], "z3_id_syn_counts")
+        ood_common = _common_eval_indices([base, *runs], "z3_ood_syn_counts")
+        ref_common = _common_eval_indices([base, *runs], "z3_id_ref_narrow_counts")
 
-        arm_id_p1_items = np.mean([_per_item_pass_at_k(r["per_item_outcomes"]["z3_id_syn_counts"], 32, 1) for r in runs], axis=0)
-        arm_id_p32_items = np.mean([_per_item_pass_at_k(r["per_item_outcomes"]["z3_id_syn_counts"], 32, 32) for r in runs], axis=0)
-        arm_ood_p1_items = np.mean([_per_item_pass_at_k(r["per_item_outcomes"]["z3_ood_syn_counts"], 32, 1) for r in runs], axis=0)
-        arm_ood_p32_items = np.mean([_per_item_pass_at_k(r["per_item_outcomes"]["z3_ood_syn_counts"], 32, 32) for r in runs], axis=0)
-        arm_ref_p1_items = np.mean([_per_item_pass_at_k(r["per_item_outcomes"]["z3_id_ref_narrow_counts"], 16, 1) for r in runs], axis=0)
+        vs_base_bs: dict[str, Any] = {}
+        for label, key, k_req, use_strat in (
+            ("z3_id_pass1", "z3_id_syn_counts", 1, True),
+            ("z3_id_pass32", "z3_id_syn_counts", 32, True),
+            ("z3_ood_pass1", "z3_ood_syn_counts", 1, True),
+            ("z3_ood_pass32", "z3_ood_syn_counts", 32, True),
+            ("z3_ref_narrow_pass1", "z3_id_ref_narrow_counts", 1, False),
+        ):
+            res_bs = _paired_arm_contrast(runs, [base], key, 32 if "syn" in key else 16, k_req, stratified_5=use_strat)
+            if res_bs is not None:
+                vs_base_bs[label] = res_bs
+        if vs_base_bs:
+            summary["vs_base_bootstrap"] = vs_base_bs
 
-        base_id_p1_items = _per_item_pass_at_k(base_id_c, 32, 1)
-        base_id_p32_items = _per_item_pass_at_k(base_id_c, 32, 32)
-        base_ood_p1_items = _per_item_pass_at_k(base_ood_c, 32, 1)
-        base_ood_p32_items = _per_item_pass_at_k(base_ood_c, 32, 32)
-        base_ref_p1_items = _per_item_pass_at_k(base_ref_c, 16, 1)
-
-        strata_id = [f"fam_{i % 5}" for i in range(len(base_id_c))]
-        strata_ood = [f"fam_{i % 5}" for i in range(len(base_ood_c))]
-        summary["vs_base_bootstrap"] = {
-            "z3_id_pass1": paired_bootstrap_diff(arm_id_p1_items, base_id_p1_items, strata=strata_id).to_dict(),
-            "z3_id_pass32": paired_bootstrap_diff(arm_id_p32_items, base_id_p32_items, strata=strata_id).to_dict(),
-            "z3_ood_pass1": paired_bootstrap_diff(arm_ood_p1_items, base_ood_p1_items, strata=strata_ood).to_dict(),
-            "z3_ood_pass32": paired_bootstrap_diff(arm_ood_p32_items, base_ood_p32_items, strata=strata_ood).to_dict(),
-            "z3_ref_narrow_pass1": paired_bootstrap_diff(arm_ref_p1_items, base_ref_p1_items).to_dict(),
-        }
-
-        mean_id_c = np.round(np.mean([r["per_item_outcomes"]["z3_id_syn_counts"] for r in runs], axis=0)).astype(int).tolist()
-        mean_ood_c = np.round(np.mean([r["per_item_outcomes"]["z3_ood_syn_counts"] for r in runs], axis=0)).astype(int).tolist()
-        summary["nfl_diagnostic_id"] = compute_nfl_diagnostic(base_id_c, mean_id_c, n_samples=32).to_dict()
-        summary["nfl_diagnostic_ood"] = compute_nfl_diagnostic(base_ood_c, mean_ood_c, n_samples=32).to_dict()
+        if id_common:
+            b_al = _align_counts_to_indices(base, "z3_id_syn_counts", id_common)
+            r_als = [_align_counts_to_indices(r, "z3_id_syn_counts", id_common) for r in runs]
+            if b_al is not None and all(x is not None and x[1] == b_al[1] for x in r_als):
+                mean_id_c = np.round(np.mean([x[0] for x in r_als if x is not None], axis=0)).astype(int).tolist()
+                summary["nfl_diagnostic_id"] = compute_nfl_diagnostic(b_al[0], mean_id_c, n_samples=b_al[1]).to_dict()
+        if ood_common:
+            b_al = _align_counts_to_indices(base, "z3_ood_syn_counts", ood_common)
+            r_als = [_align_counts_to_indices(r, "z3_ood_syn_counts", ood_common) for r in runs]
+            if b_al is not None and all(x is not None and x[1] == b_al[1] for x in r_als):
+                mean_ood_c = np.round(np.mean([x[0] for x in r_als if x is not None], axis=0)).astype(int).tolist()
+                summary["nfl_diagnostic_ood"] = compute_nfl_diagnostic(b_al[0], mean_ood_c, n_samples=b_al[1]).to_dict()
 
     # Trajectory envelope points (steps {0, 20, 40, 50, 75, 100})
     traj_steps = sorted({int(k) for r in runs for k in r["metrics"].get("trajectory", {}).keys()})

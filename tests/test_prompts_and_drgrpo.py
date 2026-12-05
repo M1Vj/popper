@@ -11,8 +11,13 @@ import numpy as np
 import pytest
 
 from popper.analysis.manifest import validate_manifest, write_verified_manifest
-from popper.envs.z3spec import DomainBox, SpecItem
-from popper.rl.colab_runner import _compute_token_logprobs, _select_stratified_mid60_indices
+from popper.envs.z3spec import DomainBox, SpecItem, extract_python_code
+from popper.rl.colab_runner import (
+    _closing_fence_eos_ids,
+    _compute_token_logprobs,
+    _select_stratified_indices,
+    _select_stratified_mid60_indices,
+)
 from popper.rl.dr_grpo import (
     compute_dr_grpo_advantages,
     compute_group_p_pos,
@@ -23,8 +28,10 @@ from popper.rl.dr_grpo import (
 )
 from popper.rl.prompts import (
     SMOLLM3_STATIC_SYSTEM_OVERRIDE,
+    SYN_ASSISTANT_PREFILL,
     build_exec_prompt,
     format_chat_prompt,
+    format_syn_prompt,
     parse_joint_exec_answer,
 )
 
@@ -366,3 +373,50 @@ def test_chunked_token_logprobs_exact_raw_ids_and_gradients() -> None:
     assert mean_ent == pytest.approx(ref_ent, abs=1e-5)
     for g1, g2 in zip(grads_chunked, grads_ref):
         assert torch.allclose(g1, g2, atol=1e-6)
+
+
+def test_prefill_code_extraction_closing_fence_and_strat100() -> None:
+    """Verify T_syn assistant prefill extraction, pure closing-fence EOS filtering, and strat100 indices."""
+    # 1. Prefilled completion with trailing ``` and epilogue text
+    prefilled = "def solve(a, b):\n    return a + b\n```\nExtra trailing prose."
+    assert extract_python_code(prefilled) == "def solve(a, b):\n    return a + b"
+
+    # 2. Unclosed leading fence
+    unclosed = "```python\ndef solve(a, b):\n    return a - b"
+    assert extract_python_code(unclosed) == "def solve(a, b):\n    return a - b"
+
+    # 3. Full fenced block with preamble & epilogue
+    fenced = "Sure!\n```python\ndef solve(a, b):\n    return a * b\n```\nHope this helps."
+    assert extract_python_code(fenced) == "def solve(a, b):\n    return a * b"
+
+    # 4. format_syn_prompt appends exact ```python\n prefill after SmolLM3 /no_think template
+    domain = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
+    spec = SpecItem("s0", "test", "piecewise_lia", "solve", domain, "desc", "def solve(a, b):\n    return a\n", 1)
+    tok_smol = _MockSmolLM3Tokenizer("05 December 2026")
+    syn_p = format_syn_prompt(tok_smol, spec, "HuggingFaceTB/SmolLM3-3B")
+    assert syn_p.endswith("<think>\n\n</think>\n" + SYN_ASSISTANT_PREFILL)
+
+    # 5. _closing_fence_eos_ids selects pure ``` tokens ONLY (never ```python!)
+    class _FenceTok:
+        def get_vocab(self) -> dict[str, int]:
+            return {"```": 10, "\n```": 11, "```\n": 12, "```python": 13, "def": 14, "`": 15}
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            inv = {10: "```", 11: "\n```", 12: "```\n", 13: "```python", 14: "def", 15: "`"}
+            return "".join(inv[i] for i in ids)
+
+    assert _closing_fence_eos_ids(_FenceTok()) == [10, 11, 12]
+
+    # 6. _select_stratified_indices(..., per_family=20) returns exact 100 items (20 per family across 5 families)
+    fams = ["piecewise_lia", "modulo_div", "bitvec_xor", "loop_accum", "branch_state"]
+    specs = [
+        SpecItem(f"id_{i}", "test", fams[i % 5], "solve", domain, "d", "def solve(a, b):\n    return a\n", 1)
+        for i in range(200)
+    ]
+    idx100 = _select_stratified_indices(specs, per_family=20)
+    assert len(idx100) == 100
+    assert len(set(idx100)) == 100
+    counts = {}
+    for i in idx100:
+        counts[specs[i].family] = counts.get(specs[i].family, 0) + 1
+    assert all(v == 20 for v in counts.values()) and len(counts) == 5

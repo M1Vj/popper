@@ -192,3 +192,17 @@ def format_chat_prompt(
     except TypeError:
         kwargs.pop("enable_thinking", None)
         return tokenizer.apply_chat_template(messages, **kwargs)
+
+
+SYN_ASSISTANT_PREFILL = "```python\n"
+
+
+def format_syn_prompt(
+    tokenizer: Any,
+    spec: SpecItem,
+    model_id: str,
+    *,
+    system_prompt: str | None = None,
+) -> str:
+    """Format T_syn prompt with uniform assistant code-fence prefill across all arms & models."""
+    return format_chat_prompt(tokenizer, build_synthesis_prompt(spec), model_id, system_prompt=system_prompt) + SYN_ASSISTANT_PREFILL
