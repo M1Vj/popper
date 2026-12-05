@@ -2,6 +2,7 @@
 
 **Vj Mabansag**  
 *Code & Reproducible Artifacts:* `https://github.com/M1Vj/popper`  
+*AI Involvement Disclosure:* Heavy AI-agent involvement across research, engineering, orchestration, auditing, and writing under human author direction and oversight (see **AI Involvement and Transparency Disclosure** below).  
 *Status:* <!-- POPPER_VAL:manuscript_status -->Pre-Registered Manuscript Draft (Phase-2 Code & Precomputed Environments Complete; Experimental Tables Awaiting SHA-256 Colab GPU Manifests — All Unrun Empirical Metrics Explicitly Marked `[PENDING_MANIFEST]`)<!-- /POPPER_VAL:manuscript_status -->
 
 ---
@@ -486,6 +487,20 @@ Every environment, training algorithm, evaluation metric, and statistical test i
 ### 7.3 Ethical Considerations & Explicit Non-Claims
 
 All datasets (`Z3Spec-1000`, `mbpp`, `newfacade/LeetCodeDataset`, `evalplus/humanevalplus`, `evalplus/mbppplus`, `cruxeval-org/cruxeval`) and models (`Qwen2.5-Coder-1.5B-Instruct`, `SmolLM3-3B`, `Qwen3-4B`) are publicly released, ungated research artifacts used strictly under their open licenses (`apache-2.0`, `mit`, `cc-by-4.0`). While automated counterexample finding touches dual-use vulnerability testing concepts, POPPER operates exclusively on self-contained algorithmic specifications and pure sandboxed functions with zero network, filesystem, or systems-exploitation capabilities. Consistent with §2.5, we explicitly disclaim frontier commercial leaderboard superiority, replacement of formal proof assistants on arbitrary stateful software, multi-turn agentic tool use, or oracle-free mutant generation.
+
+---
+
+## AI Involvement and Transparency Disclosure
+
+This research program involved heavy use of AI coding and research agents throughout its lifecycle, operated under the human author's direction, oversight, and final release approval. Specifically, AI agents substantially assisted with:
+
+- **Ideation & Literature Review:** Surveying and cross-checking 2025–2026 RLVR, `pass@k` No-Free-Lunch, counterexample-generation, and code-falsification literature against live arXiv metadata.
+- **Experimental Design & Software Implementation:** Authoring and refining the pre-registered experimental protocol, the `Z3Spec-1000` and `PyRefute-600` environments, the root-safe Linux sandbox, Dr.GRPO/NOPO trainers, and offline regression test suites.
+- **Remote GPU Experiment Orchestration:** Managing atomic remote GPU training/evaluation bursts, throughput/VRAM calibration, and manifest collection.
+- **Statistical Verification, Figures & Adversarial Auditing:** Implementing bootstrap/permutation analyses, generating publication figures, running automated adversarial code/math/security audits, and enforcing strict verifier checks.
+- **Manuscript Drafting & Editing:** Drafting, structuring, syncing, and editing this manuscript and accompanying repository documentation.
+
+To guard against AI hallucination, silent statistical drift, or fabricated claims, every empirical table, inline number, hypothesis verdict, and figure is programmatically generated from canonical SHA-256-verified run manifests (`results/manifests/*.json`) and enforced by `scripts/verify_paper_numbers.py` alongside `350+` offline unit/soundness tests and live arXiv citation checks. The human author retains full responsibility for scientific direction, methodology approval, verification review, and public release decisions.
 
 ---
 

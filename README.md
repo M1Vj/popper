@@ -6,6 +6,8 @@
 [![Manuscript](https://img.shields.io/badge/Manuscript-paper%2Fpopper.md-1f6feb.svg)](paper/popper.md)
 [![Bibliography](https://img.shields.io/badge/BibTeX-24%20Verified%20arXiv%20Entries-success.svg)](paper/references.bib)
 
+> **AI Involvement Disclosure:** This repository and manuscript were created with heavy AI-agent involvement across ideation, implementation, remote GPU orchestration, statistical verification, adversarial auditing, and writing under the human author's direction, oversight, and release approval. See [AI Involvement and Transparency Disclosure](#ai-involvement-and-transparency-disclosure) below.
+
 ---
 
 ## Thesis & Scientific Question
@@ -258,6 +260,20 @@ Every manifest in `results/manifests/*.json` embeds a canonical `content_sha256`
 |---|---|---|---|---:|---|---:|---|
 | `[PENDING_MANIFEST:manifest_ledger]` | `results/manifests/*.json` | — | — | — | — | — | `[PENDING_MANIFEST:manifest_sha256]` |
 <!-- /POPPER_BLOCK:readme_manifest_sha256 -->
+
+---
+
+## AI Involvement and Transparency Disclosure
+
+AI coding and research agents were heavily involved across the creation, execution, analysis, auditing, and writing of POPPER under the human author's direction, oversight, and release approval:
+
+- **Ideation & Literature Review:** Literature search, prior-art comparison, and live arXiv metadata verification.
+- **Experimental Design & Software Implementation:** Environment construction (`Z3Spec-1000`, `PyRefute-600`), AST-to-Z3 verification, root-safe sandbox hardening, Dr.GRPO/NOPO training code, and offline unit tests.
+- **Remote GPU Experiment Orchestration:** Automated remote GPU burst execution, memory/throughput tuning, and SHA-256 manifest synchronization.
+- **Statistical Verification, Figures & Adversarial Auditing:** Bootstrap/permutation pipelines, colorblind-safe Okabe-Ito figures, independent adversarial security/soundness/math reviews, and automated number/GFM parity checks.
+- **Manuscript & Documentation Writing:** Drafting and editing `paper/popper.md`, `README.md`, and reproducibility tooling.
+
+All reported numbers, tables, verdicts, and figures are strictly bound to SHA-256-verified manifests (`results/manifests/*.json`) and validated deterministically by `scripts/verify_paper_numbers.py` and offline `pytest` suites so no empirical result is fabricated or manually transcribed. The human author directed the research program and holds final responsibility for oversight and release approval.
 
 ---
 
