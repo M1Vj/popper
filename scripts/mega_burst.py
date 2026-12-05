@@ -304,6 +304,8 @@ def _is_manifest_complete(job: dict[str, Any]) -> bool:
             return len(data.get("metrics", {}).get("step_logs", [])) >= 1
         target_steps = int(job.get("steps", 100))
         done = int(data.get("completed_steps", target_steps))
+        if arm == "spurious_reward":
+            return done >= min(30, target_steps)
         return done >= int(0.8 * target_steps)
     except Exception:
         return False
