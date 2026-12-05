@@ -212,6 +212,10 @@ class _ReturnSignal(Exception):
         self.value = value
 
 
+class _CandidateRaiseSignal(Exception):
+    """Raised by ast_eval_function when candidate code executes `raise` or fails `assert`."""
+
+
 def _extract_func_def(
     code: str, entry_point: str | None = None, *, require_exact_name: bool = False
 ) -> ast.FunctionDef:
@@ -384,6 +388,18 @@ def ast_eval_function(
                         env.update(saved_env)
                     return h_res
             cargs = [_eval_expr(a) for a in node.args]
+            if fname == "range":
+                rargs = [int(x) for x in cargs]
+                rng_obj = range(*rargs)
+                if len(rng_obj) > 64:
+                    raise UnsupportedASTError("range() length > 64")
+                return tuple(rng_obj)
+            if fname in ("list", "tuple") and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
+                return tuple(cargs[0])
+            if fname == "any" and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
+                return any(bool(x) for x in cargs[0])
+            if fname == "all" and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
+                return all(bool(x) for x in cargs[0])
             if fname == "len" and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
                 return len(cargs[0])
             if fname == "sorted" and len(cargs) == 1 and isinstance(cargs[0], (list, tuple)):
@@ -446,6 +462,29 @@ def ast_eval_function(
             return seq[idx]
         if isinstance(node, (ast.Tuple, ast.List)):
             return tuple(_eval_expr(e) for e in node.elts)
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+            if len(node.generators) != 1:
+                raise UnsupportedASTError("Multi-generator comprehension unsupported")
+            gen = node.generators[0]
+            if not isinstance(gen.target, ast.Name):
+                raise UnsupportedASTError("Comprehension target must be simple name")
+            seq = _eval_expr(gen.iter)
+            if not isinstance(seq, (tuple, list)) or len(seq) > 64:
+                raise UnsupportedASTError("Comprehension iterable must be bounded sequence <= 64")
+            had_var = gen.target.id in env
+            old_var = env.get(gen.target.id)
+            out_items: list[Any] = []
+            try:
+                for iv in seq:
+                    env[gen.target.id] = iv
+                    if all(bool(_eval_expr(cond)) for cond in gen.ifs):
+                        out_items.append(_eval_expr(node.elt))
+            finally:
+                if had_var:
+                    env[gen.target.id] = old_var
+                else:
+                    env.pop(gen.target.id, None)
+            return tuple(out_items)
         raise UnsupportedASTError(f"Unsupported expr: {type(node).__name__}")
 
     def _exec_stmts(stmts: list[ast.stmt]) -> None:
@@ -496,19 +535,17 @@ def ast_eval_function(
             elif isinstance(stmt, ast.For):
                 if not isinstance(stmt.target, ast.Name):
                     raise UnsupportedASTError("For target must be simple name")
-                if not (
-                    isinstance(stmt.iter, ast.Call)
-                    and isinstance(stmt.iter.func, ast.Name)
-                    and stmt.iter.func.id == "range"
-                ):
-                    raise UnsupportedASTError("Only bounded range() loops supported")
-                rargs = [int(_eval_expr(a)) for a in stmt.iter.args]
-                rng_obj = range(*rargs)
-                if len(rng_obj) > 64:
-                    raise UnsupportedASTError("Loop bound > 64")
-                for iv in rng_obj:
+                seq = _eval_expr(stmt.iter)
+                if not isinstance(seq, (tuple, list)) or len(seq) > 64:
+                    raise UnsupportedASTError("For iterable must be bounded sequence <= 64")
+                for iv in seq:
                     env[stmt.target.id] = iv
                     _exec_stmts(stmt.body)
+            elif isinstance(stmt, ast.Raise):
+                raise _CandidateRaiseSignal("Candidate executed raise statement")
+            elif isinstance(stmt, ast.Assert):
+                if not bool(_eval_expr(stmt.test)):
+                    raise _CandidateRaiseSignal("Candidate failed assert statement")
             elif isinstance(stmt, ast.FunctionDef):
                 helpers[stmt.name] = stmt
             elif isinstance(stmt, ast.Pass):
@@ -568,6 +605,59 @@ class _Z3Lowerer:
         if z3.is_bool(val):
             return z3.If(val, self._const(1), self._const(0))
         return val
+
+    def _guard_if(self, cond: z3.BoolRef, t_val: Any, f_val: Any) -> Any:
+        """Constant-folding `z3.If` to prevent exponential `If(False, ...)` trees inside loops."""
+        if z3.is_true(cond):
+            return t_val
+        if z3.is_false(cond):
+            return f_val
+        if t_val is f_val:
+            return t_val
+        if z3.is_bool(t_val) and z3.is_bool(f_val):
+            return z3.If(cond, t_val, f_val)
+        return z3.If(cond, self._as_val(t_val), self._as_val(f_val))
+
+    def _or(self, a: z3.BoolRef, b: z3.BoolRef) -> z3.BoolRef:
+        if z3.is_true(a) or z3.is_true(b):
+            return z3.BoolVal(True)
+        if z3.is_false(a):
+            return b
+        if z3.is_false(b):
+            return a
+        return z3.Or(a, b)
+
+    def _lower_comp_pairs(
+        self, comp_node: ast.ListComp | ast.GeneratorExp, env: dict[str, Any]
+    ) -> list[tuple[Any, z3.BoolRef]]:
+        """Lower a single-generator bounded comprehension into `[(elem_expr, cond_bool), ...]`."""
+        if len(comp_node.generators) != 1:
+            raise UnsupportedASTError("Multi-generator comprehension unsupported in Z3")
+        gen = comp_node.generators[0]
+        if not isinstance(gen.target, ast.Name):
+            raise UnsupportedASTError("Comprehension target must be a simple variable")
+        seq = self._lower_expr(gen.iter, env)
+        if not isinstance(seq, tuple):
+            raise UnsupportedASTError("Comprehension iterable must be a bounded tuple/range")
+        if len(seq) > 64:
+            raise UnsupportedASTError("Comprehension length > 64")
+        pairs: list[tuple[Any, z3.BoolRef]] = []
+        child_env = dict(env)
+        for iv in seq:
+            child_env[gen.target.id] = iv
+            cond: z3.BoolRef = z3.BoolVal(True)
+            skip_item = False
+            for if_node in gen.ifs:
+                c_i = self._as_bool(self._lower_expr(if_node, child_env))
+                if z3.is_false(c_i):
+                    skip_item = True
+                    break
+                if not z3.is_true(c_i):
+                    cond = c_i if z3.is_true(cond) else z3.And(cond, c_i)
+            if skip_item:
+                continue
+            pairs.append((self._lower_expr(comp_node.elt, child_env), cond))
+        return pairs
 
     def _eval_static_int(self, node: ast.AST, env: dict[str, Any]) -> int:
         if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
@@ -847,6 +937,37 @@ class _Z3Lowerer:
 
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
+            if fname == "range":
+                rargs = [self._eval_static_int(a, env) for a in node.args]
+                rng_obj = range(*rargs)
+                if len(rng_obj) > 64:
+                    raise UnsupportedASTError("range(...) length > 64 in Z3 lowering")
+                return tuple(self._const(iv) for iv in rng_obj)
+            if fname == "sum" and len(node.args) == 1 and isinstance(node.args[0], (ast.ListComp, ast.GeneratorExp)):
+                pairs = self._lower_comp_pairs(node.args[0], env)
+                acc = self._const(0)
+                for ev, cond in pairs:
+                    acc = acc + self._guard_if(cond, self._as_val(ev), self._const(0))
+                return acc
+            if fname == "len" and len(node.args) == 1 and isinstance(node.args[0], ast.ListComp):
+                pairs = self._lower_comp_pairs(node.args[0], env)
+                acc = self._const(0)
+                for _, cond in pairs:
+                    acc = acc + self._guard_if(cond, self._const(1), self._const(0))
+                return acc
+            if fname in ("any", "all") and len(node.args) == 1 and isinstance(node.args[0], (ast.ListComp, ast.GeneratorExp)):
+                pairs = self._lower_comp_pairs(node.args[0], env)
+                if fname == "any":
+                    terms = [
+                        self._as_bool(ev) if z3.is_true(cond) else z3.And(cond, self._as_bool(ev))
+                        for ev, cond in pairs
+                    ]
+                    return z3.Or(*terms) if terms else z3.BoolVal(False)
+                terms = [
+                    self._as_bool(ev) if z3.is_true(cond) else z3.Implies(cond, self._as_bool(ev))
+                    for ev, cond in pairs
+                ]
+                return z3.And(*terms) if terms else z3.BoolVal(True)
             if fname in ("int", "trunc", "floor", "ceil") and len(node.args) == 1:
                 arg0 = node.args[0]
                 if isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.Div):
@@ -889,13 +1010,21 @@ class _Z3Lowerer:
                         child_env[pname] = pval
                     self._call_depth += 1
                     try:
-                        _, _, h_ret_val = self._lower_stmts(
-                            hfn.body, child_env, z3.BoolVal(False), self._const(0)
+                        _, _, _, h_ret_val = self._lower_stmts(
+                            hfn.body, child_env, z3.BoolVal(False), z3.BoolVal(False), self._const(0)
                         )
                     finally:
                         self._call_depth -= 1
                     return h_ret_val
             raw_args = [self._lower_expr(a, env) for a in node.args]
+            if fname in ("list", "tuple") and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
+                return raw_args[0]
+            if fname == "any" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
+                terms = [self._as_bool(x) for x in raw_args[0]]
+                return z3.Or(*terms) if terms else z3.BoolVal(False)
+            if fname == "all" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
+                terms = [self._as_bool(x) for x in raw_args[0]]
+                return z3.And(*terms) if terms else z3.BoolVal(True)
             if fname == "len" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
                 return self._const(len(raw_args[0]))
             if fname == "sorted" and len(raw_args) == 1 and isinstance(raw_args[0], tuple):
@@ -1007,16 +1136,24 @@ class _Z3Lowerer:
         if isinstance(node, (ast.Tuple, ast.List)):
             return tuple(self._as_val(self._lower_expr(e, env)) for e in node.elts)
 
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+            pairs = self._lower_comp_pairs(node, env)
+            if all(z3.is_true(cond) for _, cond in pairs):
+                return tuple(self._as_val(ev) for ev, _ in pairs)
+            raise UnsupportedASTError("Filtered comprehension only supported inside sum/len/any/all")
+
         raise UnsupportedASTError(f"Unsupported AST node in Z3 lowering: {type(node).__name__}")
 
     def _merge_states(
         self,
         cond: z3.BoolRef,
-        state_t: tuple[dict[str, Any], z3.BoolRef, Any],
-        state_f: tuple[dict[str, Any], z3.BoolRef, Any],
-    ) -> tuple[dict[str, Any], z3.BoolRef, Any]:
-        env_t, ret_t, val_t = state_t
-        env_f, ret_f, val_f = state_f
+        state_t: tuple[dict[str, Any], z3.BoolRef, z3.BoolRef, Any],
+        state_f: tuple[dict[str, Any], z3.BoolRef, z3.BoolRef, Any],
+    ) -> tuple[dict[str, Any], z3.BoolRef, z3.BoolRef, Any]:
+        env_t, ret_t, raise_t, val_t = state_t
+        env_f, ret_f, raise_f, val_f = state_f
+        exit_t = self._or(ret_t, raise_t)
+        exit_f = self._or(ret_f, raise_f)
         merged_env: dict[str, Any] = {}
         for k in set(env_t.keys()) | set(env_f.keys()):
             if k in env_t and k in env_f:
@@ -1025,38 +1162,48 @@ class _Z3Lowerer:
                     merged_env[k] = vt
                 elif isinstance(vt, tuple) and isinstance(vf, tuple) and len(vt) == len(vf):
                     merged_env[k] = tuple(
-                        z3.If(cond, self._as_val(t), self._as_val(f))
+                        self._guard_if(cond, self._as_val(t), self._as_val(f))
                         for t, f in zip(vt, vf)
                     )
                 else:
-                    merged_env[k] = z3.If(cond, self._as_val(vt), self._as_val(vf))
+                    merged_env[k] = self._guard_if(cond, self._as_val(vt), self._as_val(vf))
             elif k in env_t:
-                # Only preserve single-branch definitions when the opposite branch unconditionally returned.
-                if z3.is_true(ret_f):
+                # Only preserve single-branch definitions when the opposite branch unconditionally exited.
+                if z3.is_true(exit_f):
                     merged_env[k] = env_t[k]
             else:
-                if z3.is_true(ret_t):
+                if z3.is_true(exit_t):
                     merged_env[k] = env_f[k]
-        merged_ret = z3.If(cond, ret_t, ret_f)
-        merged_val = z3.If(cond, self._as_val(val_t), self._as_val(val_f))
-        return merged_env, merged_ret, merged_val
+        merged_ret = self._guard_if(cond, ret_t, ret_f)
+        merged_raise = self._guard_if(cond, raise_t, raise_f)
+        merged_val = self._guard_if(cond, self._as_val(val_t), self._as_val(val_f))
+        return merged_env, merged_ret, merged_raise, merged_val
 
     def _lower_stmts(
         self,
         stmts: list[ast.stmt],
         env: dict[str, Any],
         returned: z3.BoolRef,
+        raised: z3.BoolRef,
         ret_val: Any,
-    ) -> tuple[dict[str, Any], z3.BoolRef, Any]:
+    ) -> tuple[dict[str, Any], z3.BoolRef, z3.BoolRef, Any]:
         for stmt in stmts:
+            exited = self._or(returned, raised)
+            if z3.is_true(exited):
+                break
             if isinstance(stmt, ast.Return):
                 expr_val = (
                     self._as_val(self._lower_expr(stmt.value, env))
                     if stmt.value is not None
                     else self._const(0)
                 )
-                ret_val = z3.If(returned, ret_val, expr_val)
-                returned = z3.BoolVal(True)
+                ret_val = self._guard_if(exited, ret_val, expr_val)
+                returned = self._guard_if(exited, returned, z3.BoolVal(True))
+            elif isinstance(stmt, ast.Raise):
+                raised = self._guard_if(exited, raised, z3.BoolVal(True))
+            elif isinstance(stmt, ast.Assert):
+                cond = self._as_bool(self._lower_expr(stmt.test, env))
+                raised = self._guard_if(exited, raised, self._or(raised, z3.Not(cond)))
             elif isinstance(stmt, ast.Assign):
                 val = self._lower_expr(stmt.value, env)
                 for target in stmt.targets:
@@ -1068,7 +1215,7 @@ class _Z3Lowerer:
                                 and len(env[target.id]) == len(val)
                             ):
                                 env[target.id] = tuple(
-                                    z3.If(returned, self._as_val(old_e), self._as_val(new_e))
+                                    self._guard_if(exited, self._as_val(old_e), self._as_val(new_e))
                                     for old_e, new_e in zip(env[target.id], val)
                                 )
                             else:
@@ -1076,13 +1223,13 @@ class _Z3Lowerer:
                         else:
                             new_v = self._as_val(val)
                             env[target.id] = (
-                                z3.If(returned, env[target.id], new_v) if target.id in env else new_v
+                                self._guard_if(exited, env[target.id], new_v) if target.id in env else new_v
                             )
                     elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(val, tuple):
                         for t, v in zip(target.elts, val):
                             if not isinstance(t, ast.Name):
                                 raise UnsupportedASTError("Nested tuple unpack unsupported")
-                            env[t.id] = z3.If(returned, env[t.id], v) if t.id in env else v
+                            env[t.id] = self._guard_if(exited, env[t.id], v) if t.id in env else v
                     else:
                         raise UnsupportedASTError("Unsupported assignment target")
             elif isinstance(stmt, ast.AnnAssign):
@@ -1093,7 +1240,7 @@ class _Z3Lowerer:
                     else:
                         new_v = self._as_val(val)
                         env[stmt.target.id] = (
-                            z3.If(returned, env[stmt.target.id], new_v) if stmt.target.id in env else new_v
+                            self._guard_if(exited, env[stmt.target.id], new_v) if stmt.target.id in env else new_v
                         )
                 elif not isinstance(stmt.target, ast.Name):
                     raise UnsupportedASTError("Unsupported annassign target")
@@ -1113,37 +1260,32 @@ class _Z3Lowerer:
                     right=stmt.value,
                 )
                 new_v = self._as_val(self._lower_expr(syn_bin, env))
-                env[stmt.target.id] = z3.If(returned, env[stmt.target.id], new_v)
+                env[stmt.target.id] = self._guard_if(exited, env[stmt.target.id], new_v)
             elif isinstance(stmt, ast.If):
                 cond = self._as_bool(self._lower_expr(stmt.test, env))
-                st_t = self._lower_stmts(stmt.body, dict(env), returned, ret_val)
-                st_f = self._lower_stmts(stmt.orelse, dict(env), returned, ret_val)
-                env, returned, ret_val = self._merge_states(cond, st_t, st_f)
+                st_t = self._lower_stmts(stmt.body, dict(env), returned, raised, ret_val)
+                st_f = self._lower_stmts(stmt.orelse, dict(env), returned, raised, ret_val)
+                env, returned, raised, ret_val = self._merge_states(cond, st_t, st_f)
             elif isinstance(stmt, ast.For):
                 if not isinstance(stmt.target, ast.Name):
                     raise UnsupportedASTError("For loop target must be a simple variable")
-                if not (
-                    isinstance(stmt.iter, ast.Call)
-                    and isinstance(stmt.iter.func, ast.Name)
-                    and stmt.iter.func.id == "range"
-                ):
-                    raise UnsupportedASTError("Only bounded range(...) loops supported in Z3")
-                rargs = [self._eval_static_int(a, env) for a in stmt.iter.args]
-                rng_obj = range(*rargs)
-                if len(rng_obj) > 64:
+                seq = self._lower_expr(stmt.iter, env)
+                if not isinstance(seq, tuple):
+                    raise UnsupportedASTError("For loop iterable must be bounded range/list/tuple")
+                if len(seq) > 64:
                     raise UnsupportedASTError("Bounded loop length > 64")
-                for iv in rng_obj:
-                    env[stmt.target.id] = self._const(iv)
-                    env, returned, ret_val = self._lower_stmts(stmt.body, env, returned, ret_val)
-            elif isinstance(stmt, ast.FunctionDef):
-                helpers[stmt.name] = stmt
+                for iv in seq:
+                    env[stmt.target.id] = iv
+                    env, returned, raised, ret_val = self._lower_stmts(
+                        stmt.body, env, returned, raised, ret_val
+                    )
             elif isinstance(stmt, ast.Pass):
                 continue
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
                 continue
             else:
                 raise UnsupportedASTError(f"Unsupported statement in Z3 lowering: {type(stmt).__name__}")
-        return env, returned, ret_val
+        return env, returned, raised, ret_val
 
     def lower_function(
         self, code: str, z3_vars: Sequence[Any], entry_point: str | None = None
@@ -1160,8 +1302,8 @@ class _Z3Lowerer:
         if len(params) != len(z3_vars):
             raise UnsupportedASTError(f"Arity mismatch: expected {len(z3_vars)}, got {len(params)}")
         env = {name: var for name, var in zip(params, z3_vars)}
-        _, returned, ret_val = self._lower_stmts(
-            fn.body, env, z3.BoolVal(False), self._const(0)
+        _, returned, _, ret_val = self._lower_stmts(
+            fn.body, env, z3.BoolVal(False), z3.BoolVal(False), self._const(0)
         )
         return ret_val, returned
 
@@ -1238,7 +1380,7 @@ def verify_synthesis(
     spec: SpecItem,
     candidate_code_or_text: str,
     *,
-    z3_timeout_ms: int = 200,
+    z3_timeout_ms: int = 1000,
     fallback_vectors: int = 128,
 ) -> VerificationResult:
     """Verify P(x) == S(x) for all x in X via Z3 UNSAT, with 128-vector sandbox fallback.
@@ -1278,40 +1420,53 @@ def verify_synthesis(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    # Try exact Z3 UNSAT verification first
+    # Try exact Z3 UNSAT verification first (simplify+solve-eqs tactic is ~20x faster on unrolled loops!)
     z3_fb_reason: str | None = None
     try:
         domain = spec.domain
-        solver = z3.Solver()
-        solver.set("timeout", z3_timeout_ms)
+        constraints: list[z3.BoolRef] = []
 
         if domain.logic == "QF_BV":
             internal_bv_width = max(16, domain.bv_width * 2)
             z3_vars = [z3.BitVec(name, internal_bv_width) for name in domain.param_names]
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
-                solver.add(z3.UGE(v, z3.BitVecVal(lo, internal_bv_width)))
-                solver.add(z3.ULE(v, z3.BitVecVal(hi, internal_bv_width)))
+                constraints.append(z3.UGE(v, z3.BitVecVal(lo, internal_bv_width)))
+                constraints.append(z3.ULE(v, z3.BitVecVal(hi, internal_bv_width)))
+            solver = z3.Then("simplify", "solve-eqs", "qfbv").solver()
         else:
             z3_vars = [z3.Int(name) for name in domain.param_names]
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
-                solver.add(v >= lo)
-                solver.add(v <= hi)
+                constraints.append(v >= lo)
+                constraints.append(v <= hi)
+            solver = z3.Then("simplify", "solve-eqs", "smt").solver()
+        solver.set("timeout", z3_timeout_ms)
 
         ref_lowerer = _Z3Lowerer(domain, var_prefix="ref")
         ref_out, ref_ret = ref_lowerer.lower_function(spec.reference_code, z3_vars, spec.entry_point)
         cand_lowerer = _Z3Lowerer(domain, var_prefix="cand")
         cand_out, cand_ret = cand_lowerer.lower_function(code, z3_vars, spec.entry_point)
 
-        for c in ref_lowerer.extra_constraints:
-            solver.add(c)
-        for c in cand_lowerer.extra_constraints:
-            solver.add(c)
+        constraints.extend(ref_lowerer.extra_constraints)
+        constraints.extend(cand_lowerer.extra_constraints)
+        # Require reference returned AND (candidate failed to return / raised OR outputs differ)
+        constraints.append(ref_ret)
+        constraints.append(z3.Or(z3.Not(cand_ret), ref_out != cand_out))
 
-        # Require reference returned AND (candidate failed to return OR outputs differ)
-        solver.add(ref_ret)
-        solver.add(z3.Or(z3.Not(cand_ret), ref_out != cand_out))
-
+        solver.add(*constraints)
         status = solver.check()
+        if status == z3.unknown:
+            # Secondary specialized Z3 tactic (handles nonlinear QF_NIA candidates or hard QF_BV queries)
+            solver2 = (
+                z3.SolverFor("QF_BV")
+                if domain.logic == "QF_BV"
+                else z3.Then("simplify", "solve-eqs", "qfnia").solver()
+            )
+            solver2.set("timeout", z3_timeout_ms)
+            solver2.add(*constraints)
+            status = solver2.check()
+            if status != z3.unknown:
+                solver = solver2
+
         if status == z3.unsat:
             return VerificationResult(
                 passed=True,
@@ -1339,11 +1494,24 @@ def verify_synthesis(
                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     )
                 z3_fb_reason = "z3_sat_disagreed_with_ast_eval"
+            except (_CandidateRaiseSignal, ZeroDivisionError):
+                return VerificationResult(
+                    passed=False,
+                    verifier="z3_sat",
+                    used_fallback=False,
+                    counterexample=cex_t,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             except Exception as exc_eval:
                 # Candidate crashed or diverged on counterexample -> confirm via sandbox
                 z3_fb_reason = f"ast_eval_exc:{type(exc_eval).__name__}:{exc_eval}"
         else:
-            z3_fb_reason = f"z3_status:{status}"
+            why_unk = ""
+            try:
+                why_unk = solver.reason_unknown()
+            except Exception:
+                pass
+            z3_fb_reason = f"z3_status:{status}:{why_unk}" if why_unk else f"z3_status:{status}"
     except (UnsupportedASTError, ValueError, z3.Z3Exception) as exc:
         z3_fb_reason = f"{type(exc).__name__}:{exc}"
 

@@ -134,21 +134,36 @@ def test_idiomatic_python_ast_lowering_and_zero_false_negative_fallback() -> Non
     res_z3 = verify_synthesis(spec, cand_z3)
     assert res_z3.passed and res_z3.verifier == "z3_unsat" and not res_z3.used_fallback
 
-    # 2. Valid Python using list comprehension + sum (outside Z3 AST subset) -> MUST pass via 128-vector fallback!
-    cand_non_z3 = (
+    # 2. Bounded list comprehension + sum now lowers directly to Z3 UNSAT (zero fallback!)
+    cand_z3_comp = (
         "def solve(a, b):\n"
         "    terms = [min(a, b) if i % 2 == 0 else max(a, b) for i in range(4)]\n"
         "    return abs(a - b) + sum(terms)\n"
+    )
+    res_comp = verify_synthesis(spec, cand_z3_comp)
+    assert res_comp.passed and res_comp.verifier == "z3_unsat" and not res_comp.used_fallback
+
+    # 3. Valid Python genuinely outside Z3 AST subset (while-loop + dict) -> MUST pass via 128-vector fallback!
+    cand_non_z3 = (
+        "def solve(a, b):\n"
+        "    d = {'acc': abs(a - b), 'i': 0}\n"
+        "    while d['i'] < 4:\n"
+        "        d['acc'] += min(a, b) if d['i'] % 2 == 0 else max(a, b)\n"
+        "        d['i'] += 1\n"
+        "    return d['acc']\n"
     )
     res_fb = verify_synthesis(spec, cand_non_z3)
     assert res_fb.passed, f"Valid Python outside Z3 subset must NEVER be falsely scored 0! Got {res_fb}"
     assert res_fb.used_fallback and res_fb.verifier == "fallback_128"
 
-    # 3. Buggy list-comp candidate -> caught cleanly by 128-vector fallback
+    # 4. Buggy non-Z3 candidate -> caught cleanly by 128-vector fallback
     cand_non_z3_bug = (
         "def solve(a, b):\n"
-        "    terms = [min(a, b) if i % 2 == 0 else max(a, b) for i in range(3)]\n"
-        "    return abs(a - b) + sum(terms)\n"
+        "    d = {'acc': abs(a - b), 'i': 0}\n"
+        "    while d['i'] < 3:\n"
+        "        d['acc'] += min(a, b) if d['i'] % 2 == 0 else max(a, b)\n"
+        "        d['i'] += 1\n"
+        "    return d['acc']\n"
     )
     res_fb_bug = verify_synthesis(spec, cand_non_z3_bug)
     assert not res_fb_bug.passed and res_fb_bug.used_fallback
@@ -314,3 +329,60 @@ def test_algorithmic_semantic_rewrites_prove_z3_unsat_without_fallback() -> None
         assert res.passed and res.verifier == "z3_unsat" and not res.used_fallback, (
             f"Idiomatic rewrite failed Z3 equivalence for {name}: {res}"
         )
+
+
+def test_z3_raise_assert_comp_range_and_nia() -> None:
+    """Verify exact Z3 handling of Raise, Assert, range, filtered comprehensions, tuple loops, and QF_NIA."""
+    dom = DomainBox(("a", "b"), (-16, -16), (16, 16), logic="QF_LIA")
+    ref = "def solve(a, b):\n    return (a if a > 0 else 0) + (b if b > 0 else 0)\n"
+    spec = SpecItem("raise_comp_test", "test", "test", "solve", dom, "pos sum", ref, 1)
+
+    # 1. Unreachable defensive raise -> Z3 UNSAT
+    cand_dead_raise = (
+        "def solve(a, b):\n"
+        "    if a < -100 or b > 100:\n"
+        "        raise ValueError('out of domain')\n"
+        "    return sum(v for v in [a, b] if v > 0)\n"
+    )
+    r1 = verify_synthesis(spec, cand_dead_raise)
+    assert r1.passed and r1.verifier == "z3_unsat" and not r1.used_fallback, f"Got {r1}"
+
+    # 2. Reachable raise inside domain -> Z3 SAT counterexample (no fallback!)
+    cand_live_raise = (
+        "def solve(a, b):\n"
+        "    if a < 0:\n"
+        "        raise ValueError('neg')\n"
+        "    return a + (b if b > 0 else 0)\n"
+    )
+    r2 = verify_synthesis(spec, cand_live_raise)
+    assert (not r2.passed) and r2.verifier == "z3_sat" and (not r2.used_fallback) and r2.counterexample is not None
+    assert r2.counterexample[0] < 0
+
+    # 3. Reachable assert failure -> Z3 SAT counterexample (no fallback!)
+    cand_live_assert = (
+        "def solve(a, b):\n"
+        "    assert a >= 0\n"
+        "    return a + (b if b > 0 else 0)\n"
+    )
+    r3 = verify_synthesis(spec, cand_live_assert)
+    assert (not r3.passed) and r3.verifier == "z3_sat" and (not r3.used_fallback) and r3.counterexample is not None
+    assert r3.counterexample[0] < 0
+
+    # 4. for-loop over tuple + list(range(...)) + len([.. if ..]) -> Z3 UNSAT
+    ref_cnt = "def solve(a, b):\n    return (1 if a > 0 else 0) + (1 if b > 0 else 0) + 6\n"
+    spec_cnt = SpecItem("cnt_test", "test", "test", "solve", dom, "cnt", ref_cnt, 1)
+    cand_cnt = (
+        "def solve(a, b):\n"
+        "    acc = sum(list(range(1, 4)))\n"
+        "    for x in [a, b]:\n"
+        "        if x > 0:\n"
+        "            acc += 1\n"
+        "    return acc\n"
+    )
+    r4 = verify_synthesis(spec_cnt, cand_cnt)
+    assert r4.passed and r4.verifier == "z3_unsat" and not r4.used_fallback, f"Got {r4}"
+
+    # 5. Nonlinear candidate (QF_NIA) -> Z3 SAT without fallback
+    cand_nia = "def solve(a, b):\n    return a * b + 1\n"
+    r5 = verify_synthesis(spec, cand_nia)
+    assert (not r5.passed) and r5.verifier == "z3_sat" and not r5.used_fallback, f"Got {r5}"

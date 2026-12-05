@@ -332,7 +332,7 @@ def main() -> int:
     model_id = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
     use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
     model_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    gen_bs = 50 if vram_gb >= 32.0 else 16
+    gen_bs = 64 if vram_gb >= 22.0 else 16
     print(f"[phase0] Loading {model_id} dtype={model_dtype} gen_bs={gen_bs}", flush=True)
     tok = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(
@@ -462,7 +462,8 @@ def main() -> int:
         for p in model.parameters():
             if p.requires_grad:
                 p.data = p.data.float()
-    model.gradient_checkpointing_enable()
+    if vram_gb < 22.0:
+        model.gradient_checkpointing_enable()
     model.config.use_cache = False
 
     model.train()
@@ -472,7 +473,8 @@ def main() -> int:
     n_pilot_steps = 3 if use_bf16 else 2
     pilot_bp = 16 if use_bf16 else 4
     pilot_g = 8 if use_bf16 else 4
-    pilot_mb = 8 if vram_gb >= 32.0 else 4
+    pilot_mb = 12 if vram_gb >= 36.0 else (6 if vram_gb >= 22.0 else 4)
+    pilot_syn_max_toks = 320
     for step_i in range(n_pilot_steps):
         ts = time.perf_counter()
         batch_specs = splits["train_syn"][step_i * pilot_bp : (step_i + 1) * pilot_bp]
@@ -485,7 +487,7 @@ def main() -> int:
             model,
             tok,
             prompts_rep,
-            max_new_tokens=syn_max_toks,
+            max_new_tokens=pilot_syn_max_toks,
             temperature=0.8,
             batch_size=gen_bs,
             stop_on_code_fence=True,
