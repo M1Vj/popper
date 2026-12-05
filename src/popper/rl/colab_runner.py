@@ -1449,20 +1449,28 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     trajectory: dict[str, Any] = {}
     step_logs: list[dict[str, Any]] = []
 
-    # Hardware-calibrated eval reserve so L4/T4 NEVER overrun Colab's 2700s execution timeout,
-    # while ALWAYS preserving exact unbiased pass@32 (N=32) across all 3 tiers!
+    # Hardware-calibrated eval reserves (calibrated to live empirical T4/L4/A100 timings!)
+    # so NO hardware tier ever overruns Colab's 2700s timeout, while ALWAYS preserving exact pass@32 (N=32)!
     if vram_gb >= 36.0:
+        # A100/G4/H100: full200 N=32 takes ~6-8 min
         eval_reserve_sec = 360.0
-        full32_thresh_sec = 360.0
-        strat100_thresh_sec = 180.0
+        full32_thresh_sec = 420.0
+        strat100_thresh_sec = 200.0
+    elif vram_gb < 22.0:
+        # Tesla T4 (fp16): full200 N=32 takes ~54 min (> 45 min timeout!), so never attempt full200 on T4
+        eval_reserve_sec = 900.0
+        full32_thresh_sec = 3600.0
+        strat100_thresh_sec = 1500.0
     elif is_small_model:
-        eval_reserve_sec = 520.0
-        full32_thresh_sec = 820.0
-        strat100_thresh_sec = 380.0
+        # NVIDIA L4 (bf16, 1.5B): full200 N=32 ~26m (fits base_eval), strat100 N=32 ~13m, mid60 N=32 ~8m
+        eval_reserve_sec = 540.0
+        full32_thresh_sec = 1650.0
+        strat100_thresh_sec = 860.0
     else:
-        eval_reserve_sec = 780.0
-        full32_thresh_sec = 960.0
-        strat100_thresh_sec = 480.0
+        # NVIDIA L4 (bf16, 3B/4B): strat100 N=32 ~24m, mid60 N=32 ~14m
+        eval_reserve_sec = 900.0
+        full32_thresh_sec = 2200.0
+        strat100_thresh_sec = 1400.0
 
     def _run_guarded_final_eval(include_extra: bool) -> tuple[dict[str, Any], dict[str, Any]]:
         """Run final Z3Spec eval, keeping exact pass@32 (N=32) across full200 / strat100 / mid60 tiers."""

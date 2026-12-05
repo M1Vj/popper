@@ -150,10 +150,8 @@ def _is_compatible(job: dict) -> bool:
     if arm == "phase0_calibration":
         return True
     if arm == "base_eval":
-        # Only 1.5B base_eval runs reliably under 36 min on T4; 3B/4B base_evals require L4/A100/G4/H100!
-        if ("SmolLM3" in model_id or "Qwen3-4B" in model_id) and not _is_l4_or_better:
-            return False
-        return True
+        # All base_eval runs need full200 N=32 + extra bands + public_ood (requires L4/A100/G4/H100; T4 takes ~55m!)
+        return _is_l4_or_better
     use_lora = bool(job.get("use_lora", False))
     if (not use_lora) and (not _use_bf16):
         # Never crash Full-FT on non-bf16 T4
@@ -293,7 +291,7 @@ def _is_t4_compatible_host(job: dict[str, Any]) -> bool:
     if arm == "phase0_calibration":
         return True
     if arm == "base_eval":
-        return "SmolLM3" not in model_id
+        return False
     if not bool(job.get("use_lora", False)):
         return False
     if "SmolLM3" in model_id and arm != "falsify_sft":
