@@ -68,6 +68,7 @@ def _batch_generate_sdpa(
     top_p: float = 0.95,
     batch_size: int = 32,
     stop_strings: list[str] | None = None,
+    stop_on_code_fence: bool = False,
     extra_eos_token_ids: list[int] | None = None,
 ) -> tuple[list[str], list[int], float]:
     from popper.rl.colab_runner import _batch_generate as runner_batch_generate
@@ -82,6 +83,7 @@ def _batch_generate_sdpa(
         top_p=top_p,
         batch_size=batch_size,
         stop_strings=stop_strings,
+        stop_on_code_fence=stop_on_code_fence,
         extra_eos_token_ids=extra_eos_token_ids,
     )
     elapsed = time.perf_counter() - t0
@@ -342,11 +344,10 @@ def main() -> int:
 
     spec_map_id = {s.spec_id: s for s in splits["id_test"]}
     audit_muts = mut_narrow_id[:100]
-    closing_eos = _closing_fence_eos_ids(tok)
 
-    # 3a. Blind-Spec Leakage Gate (hide S completely!)
-    ref_max_toks = 320
-    syn_max_toks = 224
+    # 3a. Blind-Spec Leakage Gate (hide S completely!) — exact pre-registered 512 ceiling w/ early stop
+    ref_max_toks = 512
+    syn_max_toks = 512
     blind_prompts = [
         format_chat_prompt(tok, build_falsify_prompt(spec_map_id[m.spec_id], m.mutant_code, blind_spec=True), model_id)
         for m in audit_muts
@@ -397,24 +398,30 @@ def main() -> int:
         max_new_tokens=syn_max_toks,
         temperature=0.7,
         batch_size=gen_bs,
-        extra_eos_token_ids=closing_eos,
+        stop_on_code_fence=True,
     )
     syn_verdicts = []
     syn_fallbacks = []
+    fb_reason_counts: dict[str, int] = {}
     for s, out in zip(syn_specs, syn_outs):
         vr = verify_synthesis(s, out)
         syn_verdicts.append(1 if vr.passed else 0)
         syn_fallbacks.append(1 if vr.used_fallback else 0)
+        if vr.used_fallback:
+            rkey = (vr.error or "unknown")[:120]
+            fb_reason_counts[rkey] = fb_reason_counts.get(rkey, 0) + 1
     z3_fb_rate = float(np.mean(syn_fallbacks))
-    trunc_flags = [1 if l >= (syn_max_toks - 4) else 0 for l in syn_lens] + [
-        1 if l >= (ref_max_toks - 4) else 0 for l in full_ref_lens
-    ]
-    trunc_rate = float(np.mean(trunc_flags))
+    syn_trunc_rate = float(np.mean([1 if l >= (syn_max_toks - 4) else 0 for l in syn_lens]))
+    ref_trunc_rate = float(np.mean([1 if l >= (ref_max_toks - 4) else 0 for l in full_ref_lens]))
+    trunc_rate = float(np.mean([1 if l >= (syn_max_toks - 4) else 0 for l in syn_lens] + [1 if l >= (ref_max_toks - 4) else 0 for l in full_ref_lens]))
     print(
         f"[phase0] Base pi_0 Synthesis pass@1={np.mean(syn_verdicts):.4f}, "
-        f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} (gate < 0.05) in {syn_sec:.1f}s",
+        f"z3_fallback_rate={z3_fb_rate:.4f} (gate < 0.02), trunc_rate={trunc_rate:.4f} "
+        f"(syn={syn_trunc_rate:.3f}, ref={ref_trunc_rate:.3f}) in {syn_sec:.1f}s",
         flush=True,
     )
+    if fb_reason_counts:
+        print(f"[phase0] Fallback reasons: {sorted(fb_reason_counts.items(), key=lambda kv: -kv[1])[:5]}", flush=True)
 
     # 3d. OOD Synthesis baseline check (n=100)
     ood_specs = splits["ood_test"][:100]
@@ -426,7 +433,7 @@ def main() -> int:
         max_new_tokens=syn_max_toks,
         temperature=0.7,
         batch_size=gen_bs,
-        extra_eos_token_ids=closing_eos,
+        stop_on_code_fence=True,
     )
     ood_verdicts = [1 if verify_synthesis(s, out).passed else 0 for s, out in zip(ood_specs, ood_outs)]
     print(f"[phase0] Base pi_0 OOD Synthesis pass@1={np.mean(ood_verdicts):.4f} in {ood_sec:.1f}s", flush=True)
@@ -481,7 +488,7 @@ def main() -> int:
             max_new_tokens=syn_max_toks,
             temperature=0.8,
             batch_size=gen_bs,
-            extra_eos_token_ids=closing_eos,
+            stop_on_code_fence=True,
         )
         rewards = []
         for idx_c, comp in enumerate(comps):
@@ -569,8 +576,11 @@ def main() -> int:
             "base_ood_synthesis_pass1": float(np.mean(ood_verdicts)),
             "z3_fallback_rate": z3_fb_rate,
             "z3_fallback_gate_passed": z3_fb_rate < 0.02,
+            "z3_fallback_reasons": dict(sorted(fb_reason_counts.items(), key=lambda kv: -kv[1])[:10]),
+            "syn_trunc_rate": syn_trunc_rate,
+            "ref_trunc_rate": ref_trunc_rate,
             "truncation_rate_512": trunc_rate,
-            "recommended_max_completion_tokens": 512,
+            "recommended_max_completion_tokens": 512 if trunc_rate < 0.05 else 768,
             "pilot_step_seconds": step_times,
             "mean_step_seconds": float(np.mean(step_times)),
             "est_100_step_minutes": round(float(np.mean(step_times)) * 100.0 / 60.0, 2),

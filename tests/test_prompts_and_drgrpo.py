@@ -390,12 +390,54 @@ def test_prefill_code_extraction_closing_fence_and_strat100() -> None:
     fenced = "Sure!\n```python\ndef solve(a, b):\n    return a * b\n```\nHope this helps."
     assert extract_python_code(fenced) == "def solve(a, b):\n    return a * b"
 
-    # 4. format_syn_prompt appends exact ```python\n prefill after SmolLM3 /no_think template
+    # 4. format_syn_prompt matches SmolLM3 /no_think template cleanly without destructive prefill
     domain = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
     spec = SpecItem("s0", "test", "piecewise_lia", "solve", domain, "desc", "def solve(a, b):\n    return a\n", 1)
     tok_smol = _MockSmolLM3Tokenizer("05 December 2026")
     syn_p = format_syn_prompt(tok_smol, spec, "HuggingFaceTB/SmolLM3-3B")
     assert syn_p.endswith("<think>\n\n</think>\n" + SYN_ASSISTANT_PREFILL)
+
+    # 4b. Verify idiomatic math.ceil / int(a/c) / AnnAssign / divmod / bit-mask lower to Z3 with 0 fallback!
+    from popper.envs.z3spec import verify_synthesis
+
+    mod_ref = (
+        "def solve(a, b):\n"
+        "    s = a + b\n"
+        "    tq = s // 7 if s >= 0 else -((-s) // 7)\n"
+        "    cq = (b + 4) // 5\n"
+        "    return tq + cq + (a % 2)\n"
+    )
+    mod_spec = SpecItem("mod_unit", "test", "modular_arith", "solve", domain, "desc", mod_ref, 1)
+    idiomatic_cand = (
+        "import math\n"
+        "def solve(a: int, b: int) -> int:\n"
+        "    import math\n"
+        "    s: int = a + b\n"
+        "    tq: int = int(s / 7)\n"
+        "    cq: int = math.ceil(b / 5)\n"
+        "    return tq + cq + (a & 1)\n"
+    )
+    vr = verify_synthesis(mod_spec, idiomatic_cand)
+    assert vr.passed and vr.verifier == "z3_unsat" and not vr.used_fallback
+
+    # Malformed/wrong-name code must score ast_error (used_fallback=False, not inflating z3_fallback_rate!)
+    vr_bad = verify_synthesis(mod_spec, "def wrong_name(a, b):\n    return 0\n")
+    assert (not vr_bad.passed) and vr_bad.verifier == "ast_error" and (not vr_bad.used_fallback)
+
+    # 4c. _trim_ids_to_code_fence trims post-fence prose cleanly without re-tokenization
+    from popper.rl.colab_runner import _trim_ids_to_code_fence
+
+    class _PieceTok:
+        def __init__(self, pieces: list[str]) -> None:
+            self._pieces = pieces
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return "".join(self._pieces[i] for i in ids)
+
+    pieces = ["```python\n", "def solve(a, b):\n", "    return a + b\n", "```", "\n\nHere ", "is ", "extra prose."]
+    trimmed_ids, trimmed_txt = _trim_ids_to_code_fence(_PieceTok(pieces), list(range(len(pieces))))
+    assert trimmed_ids == [0, 1, 2, 3]
+    assert trimmed_txt.endswith("```") and "extra prose" not in trimmed_txt
 
     # 5. _closing_fence_eos_ids selects pure ``` tokens ONLY (never ```python!)
     class _FenceTok:

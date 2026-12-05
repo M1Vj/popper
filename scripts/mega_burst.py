@@ -316,7 +316,7 @@ def main() -> int:
     parser.add_argument("--worker-name", required=True, help="Short worker identifier (e.g. wA-b1s42).")
     parser.add_argument("--gpu", default="L4", choices=["H100", "G4", "A100", "L4", "T4"])
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
-    parser.add_argument("--max-completion-tokens", type=int, default=320)
+    parser.add_argument("--max-completion-tokens", type=int, default=512)
     parser.add_argument("--max-rounds", type=int, default=40)
     parser.add_argument("--burst-limit-sec", type=int, default=2340)
     parser.add_argument(

@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -148,6 +149,26 @@ def _closing_fence_eos_ids(tokenizer: Any) -> list[int]:
     return ids
 
 
+_CODE_FENCE_DEF_RE = re.compile(r"```(?:python|py)?\s*\n.*?\bdef\s+.*?```", re.DOTALL)
+
+
+def _trim_ids_to_code_fence(tokenizer: Any, c_ids: list[int]) -> tuple[list[int], str]:
+    """Trim exact generated token IDs to the shortest prefix closing a ```...def...``` block."""
+    txt = tokenizer.decode(c_ids, skip_special_tokens=True)
+    if not c_ids or "def " not in txt or txt.count("```") < 2 or not _CODE_FENCE_DEF_RE.search(txt):
+        return c_ids, txt
+    lo, hi = 1, len(c_ids)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        pre = tokenizer.decode(c_ids[:mid], skip_special_tokens=True)
+        if "def " in pre and pre.count("```") >= 2 and _CODE_FENCE_DEF_RE.search(pre):
+            hi = mid
+        else:
+            lo = mid + 1
+    trimmed = c_ids[:lo]
+    return trimmed, tokenizer.decode(trimmed, skip_special_tokens=True)
+
+
 def _trim_ids_to_tag(tokenizer: Any, c_ids: list[int], tag: str) -> tuple[list[int], str]:
     """Trim exact generated token IDs to the shortest prefix whose decoded text contains `tag`."""
     txt = tokenizer.decode(c_ids, skip_special_tokens=True)
@@ -251,7 +272,7 @@ def _batch_generate(
                     self._done[bi] = True
                     continue
                 txt = self._tok.decode(seq, skip_special_tokens=True)
-                if "def " in txt and txt.count("```") >= 2:
+                if "def " in txt and txt.count("```") >= 2 and _CODE_FENCE_DEF_RE.search(txt):
                     self._done[bi] = True
                 else:
                     all_done = False
@@ -355,6 +376,8 @@ def _batch_generate(
                         c_ids = row_list[:end]
                     if active_tags:
                         c_ids, dec_txt = _trim_ids_to_tag(tokenizer, c_ids, active_tags[0])
+                    elif stop_on_code_fence:
+                        c_ids, dec_txt = _trim_ids_to_code_fence(tokenizer, c_ids)
                     else:
                         dec_txt = tokenizer.decode(c_ids, skip_special_tokens=True)
                     prompt_id_lists_s.append(p_ids)
@@ -634,11 +657,11 @@ def _measure_probe_kl(
             model,
             tokenizer,
             probe_prompts,
-            max_new_tokens=192,
+            max_new_tokens=320,
             temperature=0.7,
             top_p=0.95,
             batch_size=min(32, max(1, gen_batch_size)),
-            extra_eos_token_ids=_closing_fence_eos_ids(tokenizer),
+            stop_on_code_fence=True,
         )
         target_dev = next(model.parameters()).device
         with _ref_model_context(ref_model, target_dev) as active_ref:
@@ -826,9 +849,8 @@ def _eval_z3spec_checkpoint(
 ) -> dict[str, Any]:
     """Run batched offline-style evaluation on Z3Spec ID/OOD + Falsify (+ optional bands/T_exec)."""
     t0 = time.perf_counter()
-    closing_eos = _closing_fence_eos_ids(tokenizer)
-    syn_max_new = min(int(max_new_tokens), 192)
-    ref_max_new = min(int(max_new_tokens), 224)
+    syn_max_new = max(int(max_new_tokens), 384)
+    ref_max_new = max(int(max_new_tokens), 448)
     ref_bs = int(ref_gen_batch_size) if ref_gen_batch_size is not None else int(gen_batch_size)
 
     def _run_syn(specs: Sequence[SpecItem]) -> dict[str, Any]:
@@ -844,7 +866,7 @@ def _eval_z3spec_checkpoint(
             temperature=0.7,
             top_p=0.95,
             batch_size=gen_batch_size,
-            extra_eos_token_ids=closing_eos,
+            stop_on_code_fence=True,
         )
         grouped = [outs[i * n_syn_samples : (i + 1) * n_syn_samples] for i in range(len(specs))]
         return evaluate_z3spec_synthesis_completions(specs, grouped, ks=(1, 4, 16, 32))
@@ -1936,12 +1958,12 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
         _fill_rollout(
             syn_indices,
-            max_new=min(max_completion_tokens, 192),
-            extra_eos=closing_eos_ids,
+            max_new=max(max_completion_tokens, 384),
+            fence_stop=True,
         )
         _fill_rollout(
             ans_indices,
-            max_new=min(max_completion_tokens, 224),
+            max_new=max(max_completion_tokens, 448),
             stops=["</answer>"],
         )
         _fill_rollout(

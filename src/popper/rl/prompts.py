@@ -55,7 +55,8 @@ def build_synthesis_prompt(spec: SpecItem) -> str:
         "Task: Forward Program Synthesis.\n"
         f"{spec.description}\n\n"
         f"Write a pure Python function `{sig}` implementing this specification exactly for all inputs in the domain.\n"
-        "Return ONLY the function inside a single ```python ... ``` code block."
+        "Return ONLY the concise Python function inside a single ```python ... ``` code block "
+        "(no comments, docstrings, explanation, or example usage)."
     )
 
 
@@ -194,7 +195,7 @@ def format_chat_prompt(
         return tokenizer.apply_chat_template(messages, **kwargs)
 
 
-SYN_ASSISTANT_PREFILL = "```python\n"
+SYN_ASSISTANT_PREFILL = ""
 
 
 def format_syn_prompt(
@@ -204,5 +205,5 @@ def format_syn_prompt(
     *,
     system_prompt: str | None = None,
 ) -> str:
-    """Format T_syn prompt with uniform assistant code-fence prefill across all arms & models."""
-    return format_chat_prompt(tokenizer, build_synthesis_prompt(spec), model_id, system_prompt=system_prompt) + SYN_ASSISTANT_PREFILL
+    """Format T_syn prompt uniformly across all arms & models (no destructive mid-fence truncation)."""
+    return format_chat_prompt(tokenizer, build_synthesis_prompt(spec), model_id, system_prompt=system_prompt)
