@@ -849,8 +849,8 @@ def _eval_z3spec_checkpoint(
 ) -> dict[str, Any]:
     """Run batched offline-style evaluation on Z3Spec ID/OOD + Falsify (+ optional bands/T_exec)."""
     t0 = time.perf_counter()
-    syn_max_new = max(int(max_new_tokens), 384)
-    ref_max_new = max(int(max_new_tokens), 448)
+    syn_max_new = min(int(max_new_tokens), 320) if int(max_new_tokens) >= 320 else int(max_new_tokens)
+    ref_max_new = min(int(max_new_tokens), 384) if int(max_new_tokens) >= 384 else int(max_new_tokens)
     ref_bs = int(ref_gen_batch_size) if ref_gen_batch_size is not None else int(gen_batch_size)
 
     def _run_syn(specs: Sequence[SpecItem]) -> dict[str, Any]:
@@ -1377,17 +1377,18 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
         # L4 (24 GB, bf16): 1.5B fits 128 rollout / 256 syn / 128 ref eval;
+        # NVIDIA L4 (22 GB, bf16): bs=64 avoids batch-straggler decode stalls while saturating L4 bandwidth;
         # disabling gradient_checkpointing on 1.5B (peak ~13-15GB/22GB at micro_bs=6/4) cuts trn by ~40%!
-        gen_bs = min(gen_bs, 128 if is_small_model else 64)
-        eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 192)
-        ref_eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 96)
+        gen_bs = min(gen_bs, 64)
+        eval_gen_bs = min(eval_gen_bs, 64)
+        ref_eval_gen_bs = min(eval_gen_bs, 64)
         default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 8
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
-        # A100-40GB: 128 rollout / 256 eval; no grad-ckpt on 1.5B (micro_bs=12) cuts trn by ~40%!
+        # A100-40GB: 128 rollout / 128 eval (reduces stragglers vs 256); no grad-ckpt on 1.5B (micro_bs=12)!
         gen_bs = min(gen_bs, 128)
-        eval_gen_bs = min(eval_gen_bs, 256)
-        ref_eval_gen_bs = min(eval_gen_bs, 256)
+        eval_gen_bs = min(eval_gen_bs, 128)
+        ref_eval_gen_bs = min(eval_gen_bs, 128)
         default_micro_bs = 12 if is_small_model else (16 if use_lora else 8)
         logprob_chunk_tokens = 128
     else:
@@ -1488,15 +1489,15 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         full32_thresh_sec = 3600.0
         strat100_thresh_sec = 1500.0
     elif is_small_model:
-        # NVIDIA L4 (bf16, 1.5B): full200 N=32 ~26m (fits base_eval), strat100 N=32 ~13m, mid60 N=32 ~8m
-        eval_reserve_sec = 540.0
-        full32_thresh_sec = 1650.0
-        strat100_thresh_sec = 860.0
+        # NVIDIA L4 (bf16, 1.5B): never run 60m full200 on L4; strat100 N=32 ~12m (fits base_eval + OOD!), mid60 ~7m
+        eval_reserve_sec = 480.0
+        full32_thresh_sec = 3600.0
+        strat100_thresh_sec = 900.0
     else:
-        # NVIDIA L4 (bf16, 3B/4B): strat100 N=32 ~24m, mid60 N=32 ~14m
-        eval_reserve_sec = 900.0
-        full32_thresh_sec = 2200.0
-        strat100_thresh_sec = 1400.0
+        # NVIDIA L4 (bf16, 3B/4B): strat100 N=32 ~18m, mid60 N=32 ~11m
+        eval_reserve_sec = 720.0
+        full32_thresh_sec = 3600.0
+        strat100_thresh_sec = 1200.0
 
     def _run_guarded_final_eval(include_extra: bool) -> tuple[dict[str, Any], dict[str, Any]]:
         """Run final Z3Spec eval, keeping exact pass@32 (N=32) across full200 / strat100 / mid60 tiers."""
@@ -1532,6 +1533,15 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             }
         elif rem < full32_thresh_sec:
             print(f"[popper] WallClockGuard ({rem:.0f}s left): final_eval using strat100 N=32/16 mode", flush=True)
+            strat_sids = {s.spec_id for s in id_specs_strat100}
+            strat_extra = (
+                {
+                    "coarse": [m for m in mut_coarse_id if m.spec_id in strat_sids],
+                    "ultra_thin": [m for m in mut_ultra_id if m.spec_id in strat_sids],
+                }
+                if (include_extra and rem >= strat100_thresh_sec + 180.0)
+                else None
+            )
             z3_res = _eval_z3spec_checkpoint(
                 model,
                 tokenizer,
@@ -1544,7 +1554,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                 max_new_tokens=max_completion_tokens,
                 gen_batch_size=eval_gen_bs,
                 ref_gen_batch_size=ref_eval_gen_bs,
-                include_extra_bands=None,
+                include_extra_bands=strat_extra,
                 include_joint_exec=True,
                 guard=guard,
             )
@@ -1958,12 +1968,12 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
         _fill_rollout(
             syn_indices,
-            max_new=max(max_completion_tokens, 384),
+            max_new=min(max_completion_tokens, 320),
             fence_stop=True,
         )
         _fill_rollout(
             ans_indices,
-            max_new=max(max_completion_tokens, 448),
+            max_new=min(max_completion_tokens, 384),
             stops=["</answer>"],
         )
         _fill_rollout(
