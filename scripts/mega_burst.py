@@ -326,8 +326,8 @@ def main() -> int:
     parser.add_argument("--gpu", default="L4", choices=["H100", "G4", "A100", "L4", "T4"])
     parser.add_argument(
         "--gpu-pool",
-        default="G4,A100,L4",
-        help="Comma-separated GPU pool passed to colab_lease.py (default 'G4,A100,L4' skips unavailable H100; '' disables override).",
+        default="A100,L4",
+        help="Comma-separated GPU pool passed to colab_lease.py (default 'A100,L4' skips unavailable H100/G4; '' disables override).",
     )
     parser.add_argument("--wait-timeout-sec", type=int, default=7200)
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
