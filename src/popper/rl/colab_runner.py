@@ -1453,11 +1453,12 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = 4
         logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
-        # NVIDIA L4 (22 GB, bf16): bs=64 avoids batch-straggler decode stalls while saturating L4 bandwidth;
+        # NVIDIA L4 (22 GB, bf16): 1.5B uses 128 rollout/eval (single pass per RLVR step -> ~1.7x faster
+        # weight-bandwidth utilization, with automatic OOM backoff); 3B/4B stays at 64.
         # gradient_checkpointing keeps peak VRAM ~13-15 GB/22 GB safely across all 1.5B & 3B/4B arms!
-        gen_bs = min(gen_bs, 64)
-        eval_gen_bs = min(eval_gen_bs, 64)
-        ref_eval_gen_bs = min(eval_gen_bs, 64)
+        gen_bs = min(gen_bs, 128 if is_small_model else 64)
+        eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
+        ref_eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
         default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 4
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
@@ -2297,13 +2298,13 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
 
         # P0-G5 Fast Mid-60 Intermediate Trajectory Envelope Checkpoint Evaluation
         # On A100/G4/H100 (vram >= 36GB): run ALL eval_steps {20, 40, 50, 75}.
-        # On L4 (vram < 36GB): always run step==50 (equal-6,400-forward-rollout P0-G5 control),
-        # and only run extra intermediate steps when >= 1650s remain so 100 steps complete in 1 burst!
+        # On L4 (vram < 36GB): run step==50 (or extra steps) only when >= 1650s remain so
+        # 1.5B Full-FT RLVR reliably reaches >= 85-100 steps inside a single L4 burst!
         should_run_mid_ckpt = (
             step in eval_steps
             and step < steps
             and guard.remaining_sec >= (eval_reserve_sec + 220.0)
-            and (vram_gb >= 36.0 or step == 50 or guard.remaining_sec >= 1650.0)
+            and (vram_gb >= 36.0 or guard.remaining_sec >= 1650.0)
         )
         if should_run_mid_ckpt:
             kl_t = _measure_probe_kl(

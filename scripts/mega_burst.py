@@ -103,9 +103,13 @@ _vram_gb = (
 _use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
 _is_fast_gpu = _vram_gb >= 36.0  # A100 / H100 / G4 (high bandwidth!)
 _is_l4_or_better = _vram_gb >= 22.0 and _use_bf16
+if not _is_fast_gpu:
+    # Give L4 bursts up to 51 min (3060s, safely inside 3450s timeout & 60m token expiry)
+    # so 1.5B Full-FT RLVR reaches 85-100 steps + mid60 final eval in a single L4 lease!
+    _BURST_LIMIT = max(_BURST_LIMIT, 3060)
 print(
     f"[mega-burst] Live GPU={{_gpu_name}} VRAM={{_vram_gb}}GB bf16={{_use_bf16}} "
-    f"fast={{_is_fast_gpu}} l4+={{_is_l4_or_better}} setup_sec={{time.monotonic()-_t0:.1f}}",
+    f"fast={{_is_fast_gpu}} l4+={{_is_l4_or_better}} limit={{_BURST_LIMIT}}s setup_sec={{time.monotonic()-_t0:.1f}}",
     flush=True,
 )
 
@@ -230,7 +234,7 @@ for job in JOBS:
                 break
     else:
         job_cfg = dict(job)
-        job_cfg["wall_guard_sec"] = max(300.0, min(float(job.get("wall_guard_sec", 2280.0)), rem))
+        job_cfg["wall_guard_sec"] = max(300.0, min(float(_BURST_LIMIT), rem))
         try:
             run_job(job_cfg)
             if (MANIFEST_DIR / m_name).is_file():
@@ -395,7 +399,7 @@ def main() -> int:
                 "--sync-down-local",
                 str(MANIFEST_DIR),
                 "--timeout",
-                "3000",
+                "3450",
             ]
             print(
                 f"[{args.worker_name}] ROUND {round_num}/{args.max_rounds} on {req_gpu} "
