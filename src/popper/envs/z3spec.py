@@ -689,11 +689,23 @@ class _Z3Lowerer:
         return q_f, r_f
 
     def _as_bool(self, val: Any) -> z3.BoolRef:
+        if isinstance(val, bool):
+            return z3.BoolVal(val)
+        if isinstance(val, int):
+            return z3.BoolVal(val != 0)
+        if not z3.is_expr(val):
+            raise UnsupportedASTError(f"Non-scalar value cannot be coerced to bool: {type(val).__name__}")
         if z3.is_bool(val):
             return val
         return val != self._const(0)
 
     def _as_val(self, val: Any) -> Any:
+        if isinstance(val, bool):
+            return self._const(1 if val else 0)
+        if isinstance(val, int):
+            return self._const(val)
+        if not z3.is_expr(val):
+            raise UnsupportedASTError(f"Non-scalar value cannot be coerced to scalar: {type(val).__name__}")
         if z3.is_bool(val):
             return z3.If(val, self._const(1), self._const(0))
         return val
@@ -1758,7 +1770,7 @@ def verify_synthesis(
             except Exception:
                 pass
             z3_fb_reason = f"z3_status:{status}:{why_unk}" if why_unk else f"z3_status:{status}"
-    except (UnsupportedASTError, ValueError, z3.Z3Exception) as exc:
+    except (UnsupportedASTError, ValueError, TypeError, z3.Z3Exception) as exc:
         z3_fb_reason = f"{type(exc).__name__}:{exc}"
 
     # Zero-False-Negative 128-Vector Sandbox Fallback

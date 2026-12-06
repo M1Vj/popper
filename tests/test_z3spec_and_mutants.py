@@ -537,3 +537,23 @@ def test_z3_soundness_rejects_all_7_false_positive_exploits() -> None:
     r_forelse = verify_synthesis(spec_lia_add, cand_forelse)
     assert not r_forelse.passed, f"for...else exploit falsely passed: {r_forelse}"
 
+
+def test_z3_rejects_tuple_in_scalar_arithmetic_without_crash() -> None:
+    """Malformed candidates using tuples in scalar ops (e.g. `(a, b) // 2`) must fail cleanly, never crash Z3 lowering."""
+    dom_lia = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
+    spec = SpecItem("tuple_arith_guard", "test", "unit", "solve", dom_lia, "add", "def solve(a, b):\n    return a + b\n", 1)
+
+    cand_tuple_div = (
+        "def solve(a, b):\n"
+        "    def helper(x):\n"
+        "        return (x, x + 1) // 2\n"
+        "    return helper(a) + b\n"
+    )
+    res = verify_synthesis(spec, cand_tuple_div)
+    assert not res.passed and res.verifier == "runtime_error", res
+
+    cand_tuple_bool = "def solve(a, b):\n    return 1 if (a, b) else 0\n"
+    res2 = verify_synthesis(spec, cand_tuple_bool)
+    assert not res2.passed, res2
+
+
