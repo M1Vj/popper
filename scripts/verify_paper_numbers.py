@@ -2136,6 +2136,10 @@ def _check_math_expr_hygiene(
     errors: list[str] = []
     if re.search(r"(?<!\\)%", expr):
         errors.append(f"{path.name}:{lineno}: stray unescaped '%' inside {kind} math")
+    if re.search(r"\\operatorname\b", expr):
+        errors.append(
+            f"{path.name}:{lineno}: forbidden '\\operatorname' inside {kind} math (blocked by GitHub MathJax; use '\\mathrm')"
+        )
     depth = 0
     i = 0
     while i < len(expr):
@@ -2155,8 +2159,8 @@ def _check_math_expr_hygiene(
     return errors
 
 
-def _check_inline_math_on_line(path: Path, lineno: int, no_code: str, errors: list[str]) -> None:
-    """Validate balanced inline `$...$` delimiters, spacing, braces, and `%`."""
+def _check_inline_math_on_line(path: Path, lineno: int, no_code: str, errors: list[str]) -> int:
+    """Validate balanced inline `$...$` delimiters, spacing, braces, `%`, and macros; return span count."""
     dollar_positions: list[int] = []
     idx = 0
     while idx < len(no_code):
@@ -2172,8 +2176,9 @@ def _check_inline_math_on_line(path: Path, lineno: int, no_code: str, errors: li
 
     if len(dollar_positions) % 2 != 0:
         errors.append(f"{path.name}:{lineno}: unbalanced inline '$' math delimiter")
-        return
+        return len(dollar_positions) // 2
 
+    span_count = 0
     for p_i in range(0, len(dollar_positions), 2):
         start = dollar_positions[p_i]
         end = dollar_positions[p_i + 1]
@@ -2181,11 +2186,13 @@ def _check_inline_math_on_line(path: Path, lineno: int, no_code: str, errors: li
         if not expr:
             errors.append(f"{path.name}:{lineno}: empty inline math '$$'")
             continue
+        span_count += 1
         if expr[0].isspace() or expr[-1].isspace():
             errors.append(
                 f"{path.name}:{lineno}: leading/trailing whitespace inside inline math '${expr}$' breaks GitHub GFM KaTeX"
             )
         errors.extend(_check_math_expr_hygiene(path, lineno, expr, "inline"))
+    return span_count
 
 
 def _github_heading_slug(title: str) -> str:
@@ -2249,6 +2256,8 @@ def check_gfm_and_latex_hygiene(
     fence_start_line = 0
     mermaid_buf: list[str] = []
     mermaid_blocks: list[tuple[int, list[str]]] = []
+    math_fence_buf: list[str] = []
+    math_span_count = 0
 
     in_display_math = False
     display_start_line = 0
@@ -2256,6 +2265,7 @@ def check_gfm_and_latex_hygiene(
 
     math_errors: list[str] = []
     prose_dd_errors: list[str] = []
+    dd_block_errors: list[str] = []
     backtick_latex_errors: list[str] = []
     table_count = 0
     headings: set[str] = set()
@@ -2274,17 +2284,26 @@ def check_gfm_and_latex_hygiene(
                 fence_lang = stripped[3:].strip().lower()
                 fence_start_line = lineno
                 mermaid_buf = []
+                math_fence_buf = []
             else:
                 if fence_lang == "mermaid":
                     mermaid_blocks.append((fence_start_line, list(mermaid_buf)))
+                elif fence_lang == "math":
+                    math_span_count += 1
+                    math_errors.extend(
+                        _check_math_expr_hygiene(path, fence_start_line, "\n".join(math_fence_buf), "fenced-math")
+                    )
                 in_fence = False
                 fence_lang = ""
                 mermaid_buf = []
+                math_fence_buf = []
             i += 1
             continue
         if in_fence:
             if fence_lang == "mermaid":
                 mermaid_buf.append(raw_line)
+            elif fence_lang == "math":
+                math_fence_buf.append(raw_line)
             i += 1
             continue
 
@@ -2321,9 +2340,12 @@ def check_gfm_and_latex_hygiene(
         if "$$$" in no_code:
             math_errors.append(f"{fname}:{lineno}: corrupted '$$$' math delimiter")
 
-        # Display math open / single-line $$...$$ — forbid raw $$ inline with prose!
+        # Display math open / single-line $$...$$ — forbid ALL $$ display blocks (GFM strips backslashes; use ```math fences!)
         dd_matches = [m.start() for m in re.finditer(r"(?<!\\)\$\$", no_code)]
         if dd_matches:
+            dd_block_errors.append(
+                f"{fname}:{lineno}: forbidden '$$' display math block (GFM strips backslashes before MathJax; use fenced ```math ... ``` instead)"
+            )
             if len(dd_matches) == 1:
                 before = no_code[: dd_matches[0]].strip()
                 after = no_code[dd_matches[0] + 2 :].strip()
@@ -2334,15 +2356,17 @@ def check_gfm_and_latex_hygiene(
                 in_display_math = True
                 display_start_line = lineno
                 display_buf = [after] if after else []
+                math_span_count += 1
                 i += 1
                 continue
             elif len(dd_matches) % 2 == 0:
                 outside_prose = re.sub(r"(?<!\\)\$\$.*?(?<!\\)\$\$", "", no_code).strip()
                 if outside_prose:
                     prose_dd_errors.append(
-                        f"{fname}:{lineno}: raw '$$' inline with prose ({outside_prose[:60]!r}); use $...$ or standalone display block"
+                        f"{fname}:{lineno}: raw '$$' inline with prose ({outside_prose[:60]!r}); use $...$ or fenced ```math block"
                     )
                 for p_idx in range(0, len(dd_matches), 2):
+                    math_span_count += 1
                     expr = no_code[dd_matches[p_idx] + 2 : dd_matches[p_idx + 1]]
                     math_errors.extend(_check_math_expr_hygiene(path, lineno, expr, "display"))
                 no_code = outside_prose
@@ -2394,7 +2418,7 @@ def check_gfm_and_latex_hygiene(
                     t_errs.append(
                         f"{fname}:{row_idx + 1}: table row has {len(r_cells)} cols, expected {expected_cols} (possible unescaped '|')"
                     )
-                _check_inline_math_on_line(path, row_idx + 1, r_no_code, t_errs)
+                math_span_count += _check_inline_math_on_line(path, row_idx + 1, r_no_code, t_errs)
                 row_count += 1
                 row_idx += 1
 
@@ -2417,18 +2441,25 @@ def check_gfm_and_latex_hygiene(
                     f"{fname}:{lineno}: LaTeX macro inside inline backticks (`{span}`)"
                 )
 
-        _check_inline_math_on_line(path, lineno, no_code, math_errors)
+        math_span_count += _check_inline_math_on_line(path, lineno, no_code, math_errors)
         i += 1
 
     fence_err = [f"{fname}: unclosed fenced code block (```)"] if in_fence else []
     disp_err = [f"{fname}:{display_start_line}: unclosed display math block ($$)"] if in_display_math else []
-    errors.extend(fence_err + disp_err + math_errors + prose_dd_errors + backtick_latex_errors)
+    math_budget_err = (
+        [f"{fname}: {math_span_count} math spans exceeds GitHub Chromium MathJax cap (<= 600; target <= 550)"]
+        if math_span_count > 600
+        else []
+    )
+    errors.extend(fence_err + disp_err + dd_block_errors + math_budget_err + math_errors + prose_dd_errors + backtick_latex_errors)
 
     if ledger is not None:
         ledger.record(CAT_HYGIENE, f"{fname}:code_fences_balanced", not fence_err, "balanced" if not fence_err else fence_err[0])
         ledger.record(CAT_HYGIENE, f"{fname}:display_math_balanced", not disp_err, "balanced" if not disp_err else disp_err[0])
+        ledger.record(CAT_HYGIENE, f"{fname}:zero_dd_display_blocks", not dd_block_errors, "0 $$ blocks (```math only)" if not dd_block_errors else "; ".join(dd_block_errors[:3]))
+        ledger.record(CAT_HYGIENE, f"{fname}:math_renderer_budget_le_600", not math_budget_err, f"{math_span_count}/600 spans")
         ledger.record(CAT_HYGIENE, f"{fname}:no_raw_dd_inline_with_prose", not prose_dd_errors, "clean" if not prose_dd_errors else "; ".join(prose_dd_errors))
-        ledger.record(CAT_HYGIENE, f"{fname}:math_delimiters_braces_pct", not math_errors, "clean" if not math_errors else "; ".join(math_errors))
+        ledger.record(CAT_HYGIENE, f"{fname}:math_delimiters_braces_pct_operatorname", not math_errors, "clean" if not math_errors else "; ".join(math_errors))
         ledger.record(CAT_HYGIENE, f"{fname}:no_latex_in_backticks", not backtick_latex_errors, "clean" if not backtick_latex_errors else "; ".join(backtick_latex_errors))
 
         # Per-Mermaid block validation
@@ -2719,6 +2750,18 @@ def check_gfm_via_gh(
         if "$$" in chunk:
             dd_leaks.append(f"{fname}: unrendered '$$' delimiter leaked into <{tag}>: {chunk[:120]!r}")
 
+    # GitHub /markdown wraps inline $...$ in <math-renderer> and ```math in <pre lang="math">;
+    # count both directly so total client-side MathJax renderers stay strictly <= 600.
+    live_math_count = len(re.findall(r"<math-renderer\b", html)) + len(
+        re.findall(r'<pre\s+lang="math"', html)
+    )
+    ok_math_cap = live_math_count <= 600
+    if not ok_math_cap:
+        errors.append(f"{fname}: live GitHub GFM emitted {live_math_count} math blocks/renderers (> 600 Chromium MathJax cap)")
+    ok_no_operatorname_html = "\\operatorname" not in html
+    if not ok_no_operatorname_html:
+        errors.append(f"{fname}: forbidden '\\operatorname' present in live GitHub GFM HTML output")
+
     errors.extend(pipe_leaks + dd_leaks)
     if ledger is not None:
         ledger.record(
@@ -2732,6 +2775,18 @@ def check_gfm_via_gh(
             f"{fname}:no_unrendered_dd_blocks",
             not dd_leaks,
             "0 unrendered $$" if not dd_leaks else f"{len(dd_leaks)} leak(s)",
+        )
+        ledger.record(
+            CAT_GH_GFM,
+            f"{fname}:live_math_renderer_le_600",
+            ok_math_cap,
+            f"{live_math_count}/600 live math spans",
+        )
+        ledger.record(
+            CAT_GH_GFM,
+            f"{fname}:live_zero_operatorname",
+            ok_no_operatorname_html,
+            "0 \\operatorname in HTML" if ok_no_operatorname_html else "found \\operatorname",
         )
 
     return auditor.table_count, errors

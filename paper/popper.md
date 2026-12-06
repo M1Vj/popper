@@ -96,29 +96,29 @@ Every specification $S \in \mathcal{S}$ over an explicit finite integer Cartesia
 
 **1. Forward Program Synthesis ($\mathcal{T}_{\text{syn}}$).** Given natural-language and formal-contract specification $S$ over $\mathcal{X}$, emit a pure Python implementation $P$. Exact formal reward:
 
-$$
+```math
 r_{\text{syn}}(S, P) = \mathbb{I}\!\Big[\mathrm{Z3\_UNSAT}\big(\exists x \in \mathcal{X}:\; \mathrm{ret}_S(x) \land (\neg \mathrm{ret}_P(x) \lor P(x) \neq S(x))\big)\Big] \in \{0, 1\},
-$$
+```
 
 augmented by our zero-false-negative 128-vector sandbox fallback when valid candidate code falls outside the Z3 AST subset or exceeds the 1000 ms SMT timeout (§3.2).
 
 **2. Inverse Boundary Falsification ($\mathcal{T}_{\text{ref}}(\epsilon)$).** Given specification $S$ and a near-miss buggy implementation $P_\epsilon$ whose exact failure-set measure
 
-$$
+```math
 \epsilon(P_\epsilon, S) = \Pr_{x \sim \mathcal{U}(\mathcal{X})}\big[P_\epsilon(x) \neq S(x)\big]
-$$
+```
 
 is certified inside a target band $[\epsilon_{\min}, \epsilon_{\max}] \subset (0, 1)$, emit a concrete witness input $x^* \in \mathcal{X}$ inside `<answer>{...}</answer>`. Pure-AST deterministic reward (`< 1 ms`/check, zero `exec`/`eval`):
 
-$$
+```math
 r_{\text{ref}}(S, P_\epsilon, x^*) = \mathbb{I}\!\big[x^* \in \mathcal{X} \;\land\; P_\epsilon(x^*) \neq S(x^*)\big] \in \{0, 1\}.
-$$
+```
 
 **3. Joint Spec+Code Forward Execution Confound Control ($\mathcal{T}_{\text{exec}}$, `P1-G5`).** Given the **exact same `(S, P_ε)` prompt pair** as $\mathcal{T}_{\text{ref}}$ plus a single concrete input $x_0 \in \mathcal{X}$—strictly balanced 50% agreeing ($S(x_0) = P_\epsilon(x_0)$) and 50% disagreeing ($S(x_0) \neq P_\epsilon(x_0)$)—predict **both** integer outputs $(\hat{y}_S, \hat{y}_P)$ inside `<answer>{"spec": <int>, "code": <int>}</answer>`:
 
-$$
+```math
 r_{\text{exec}}\!\big(S, P_\epsilon, x_0, (\hat{y}_S, \hat{y}_P)\big) = \mathbb{I}\!\big[\hat{y}_S = S(x_0) \;\land\; \hat{y}_P = P_\epsilon(x_0)\big] \in \{0, 1\}.
-$$
+```
 
 Requiring both $S(x_0)$ and $P_\epsilon(x_0)$ jointly prevents the policy from ignoring either the specification or the buggy code, while removing *inverse counterexample search* completely. Any margin of `Falsify-Only` over `Exec-Only` or of `Popperian-Dual (Syn+Ref)` over `Syn+Exec` is therefore causally isolated to inverse boundary falsification rather than passive code exposure, specification parsing, or multi-task regularization.
 
@@ -152,9 +152,9 @@ The precomputed dataset bundle (`src/popper/data/z3spec_1000.json`) contains **1
 **Exact `QF_LIA` vs. `QF_BV` Partitioning (`P0-G6`).** Standard SMT `SDiv`/`SRem` truncates toward zero, disagreeing with Python's floor-division (`//`) and modulo (`%`) on negative operands (e.g., `-7 // 3 == -3, -7 % 3 == 2` in Python vs. `-2, -1` in `SDiv`/`SRem`). Our path-sensitive symbolic lowerer (`_Z3Lowerer`) eliminates this bug completely by cleanly partitioning the two theories:
 **Exact `QF_LIA` Partitioning.** In **`QF_LIA`**, every floor-division or modulo by a compile-time non-zero integer constant $c \in \mathbb{Z} \setminus \{0\}$ lowers directly to SMT-LIB2 integer division and remainder with **zero fresh auxiliary variables**:
 
-$$
+```math
 (a \mathbin{//} c,\; a \bmod c) = \begin{cases} (a / c,\; a \bmod c) & \text{if } c > 0, \\ ((-a) / k,\; -((-a) \bmod k)) & \text{if } c = -k < 0, \end{cases}
-$$
+```
 
 which satisfies $a = q \cdot c + r$ ($0 \le r < c$ for $c > 0$; $c < r \le 0$ for $c < 0$) and is bit-for-bit equivalent to Python `//` and `%` for all positive and negative $a, c$ without introducing auxiliary variables that slow down Z3 LIA solving.
 
@@ -187,7 +187,7 @@ To validate transfer beyond procedural SMT specs, `PyRefute-600` (`src/popper/en
 3. **Offline Pre-Frozen Hypothesis Oracles:** Rather than running live Hypothesis inside RL steps (which triggers SQLite lock contention and non-determinism), `generate_frozen_vectors_hypothesis` freezes up to 64 deterministic edge-case + seeded Hypothesis ConjectureData inputs per task offline, discarding trivial functions with `< 2` distinct outputs. On disk (`src/popper/data/pyrefute_600.json`), this strict pipeline yields **483 verified non-constant tasks** (`340` train / `143` held-out test: `222` `mbpp_disjoint` + `261` primitive `LeetCodeDataset`), of which **318** admit natural single-site AST mutants failing between `1` and `⌊64/3⌋ = 21` vectors (`223` in train, `95` in test), with **0 cross-split or intra-split normalized AST-hash / prompt duplicates** and timeout/RSS anti-hack verification (`verify_pyrefute_witness` requires witness inputs to produce a valid clean reference output before rewarding a mutant crash/mismatch). Programmatic audit (`verify_zero_overlap_against_evalplus`) verifies **0 task-ID overlaps** and **0 normalized AST-hash overlaps** with `MBPP+` and `HumanEval+`.
 
 **Root-Safe Linux Subprocess Sandbox (`src/popper/envs/sandbox.py`, `P0-G2`).** Standard Python sandboxes fail on Colab containers because Colab executes as UID 0 (`root`), where `RLIMIT_NPROC=1` starves sibling threads, and `RLIMIT_AS=512MB` crashes OpenMP/glibc virtual-memory mappings. Our sandbox resolves every failure mode:
-- **Static AST Gate (`check_ast_safety`):** Rejects *all* dunder identifiers, attributes, function names, and parameter names (`__*__`), 16 dangerous builtins (`eval`, `exec`, `compile`, `open`, `getattr`, `setattr`, `globals`, `locals`, etc.), relative or non-whitelisted imports (strict 13-module stdlib allowlist: `bisect`, `cmath`, `collections`, `decimal`, `fractions`, `functools`, `heapq`, `itertools`, `math`, `operator`, `re`, `string`, `typing`), and non-`Solution` or inheriting classes. For official EvalPlus `HumanEval+`/`MBPP+` grading (`trusted_test_harness=True`), untrusted model completions still undergo full `check_ast_safety` while the trusted EvalPlus harness executes with site-packages (`numpy`) enabled inside the same isolated process group.
+- **Static AST Gate (`check_ast_safety`):** Rejects *all* dunder identifiers, attributes, function names, and parameter names (`__*__`), 16 dangerous builtins (`eval`, `exec`, `compile`, `open`, `getattr`, `setattr`, `globals`, `locals`, etc.), relative or non-whitelisted imports (strict 12-module stdlib allowlist: `bisect`, `cmath`, `collections`, `decimal`, `fractions`, `functools`, `heapq`, `itertools`, `math`, `re`, `string`, `typing`), and non-`Solution` or inheriting classes. For official EvalPlus `HumanEval+`/`MBPP+` grading (`trusted_test_harness=True`), untrusted model completions still undergo full `check_ast_safety` while the trusted EvalPlus harness executes with site-packages (`numpy`) enabled inside the same isolated process group.
 - **Process-Group Isolation:** Spawns `python -I -S` with `start_new_session=True`, **never** sets `RLIMIT_NPROC`, sets `RLIMIT_CPU=1s`, `RLIMIT_AS=4 GiB` (Linux), and `RLIMIT_FSIZE=0`, while the parent monitors total process-group physical RSS (`/proc/<pid>/status` `VmRSS` on Linux) against a `512 MiB` ceiling and wall timeout (`1.0–1.5s`), terminating violators via `os.killpg(pgid, SIGKILL)`.
 - **Unspoofable Dedicated-FD Channel:** Structured results return over a dedicated inherited pipe FD framed with a length-prefixed sentinel (`__POPPER_SANDBOX_RESULT__:<len>:<json>`), preventing candidate `print()` output or `sys.exit(0)` calls from spoofing verification.
 
@@ -197,25 +197,25 @@ All RLVR arms share identical rollout budgets ($B_{\text{prompts}} = 16$ prompts
 
 **Unbiased Dr.GRPO \cite{liu2025drgrpo}.** For each prompt group $g$ of size $G$, group-centered advantages omit standard-deviation division so all-0 and all-1 groups contribute exact zero gradient and high-variance groups are never amplified:
 
-$$
+```math
 \hat{A}_i = r_i - \bar{r}_g, \qquad \bar{r}_g = \frac{1}{G}\sum_{j \in g} r_j \in [0, 1].
-$$
+```
 
 Using DAPO-style asymmetric clipping $(\epsilon_{\text{low}}, \epsilon_{\text{high}}) = (0.20, 0.28)$ \cite{yu2025dapo} and a constant token denominator $B \cdot L_{\max}$ ($L_{\max} = 512$, removing per-sequence length bias and preserving exact EOS token IDs with zero BPE re-tokenization drift):
 
-$$
+```math
 \mathcal{L}_{\text{Dr.GRPO}}(\theta) = -\frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \sum_{t=1}^{|y_i|} \min\!\Big(\rho_{i,t}(\theta)\,\hat{A}_i,\; \mathrm{clip}\big(\rho_{i,t}(\theta),\, 1 - \epsilon_{\text{low}},\, 1 + \epsilon_{\text{high}}\big)\,\hat{A}_i\Big),
-$$
+```
 
 where $\rho_{i,t}(\theta) = \exp\!\big(\mathrm{clamp}(\log \pi_\theta(y_{i,t} \mid x_i, y_{i,<t}) - \log \pi_{\text{old}}(y_{i,t} \mid x_i, y_{i,<t}), -20, 20)\big)$.
 
 **Faithful, Scale-Matched Sequence-Level NOPO \cite{xu2026nopo} (`arXiv:2611.17287`).** Our strongest forward `pass@k`-preserving baseline treats non-falsified rollouts ($r_i = 1$) as unlabeled (weight $0$) and suppresses only verified negatives ($r_i = 0$) relative to frozen reference $\pi_0$ via the sequence-level mean log-ratio $\bar{\delta}_i(\theta) = \frac{1}{|y_i|}\sum_{t=1}^{|y_i|} \mathrm{clamp}(\log \pi_\theta(y_{i,t}) - \log \pi_0(y_{i,t}), -20, 20)$, weighted by the batch-precomputed non-falsified group adapter $p_{\text{pos}}(g_i) = \frac{1}{G}\sum_{j \in g_i} r_j$:
 
-$$
-\mathcal{L}_{\text{NOPO}}(\theta) = \frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \mathbb{I}[r_i = 0] \cdot |y_i| \cdot \frac{2\, p_{\text{pos}}(g_i)}{\beta}\, \operatorname{softplus}\!\big(\beta\,\bar{\delta}_i(\theta)\big),
-$$
+```math
+\mathcal{L}_{\text{NOPO}}(\theta) = \frac{1}{B \cdot L_{\max}} \sum_{i=1}^{B} \mathbb{I}[r_i = 0] \cdot |y_i| \cdot \frac{2\, p_{\text{pos}}(g_i)}{\beta}\, \mathrm{softplus}\!\big(\beta\,\bar{\delta}_i(\theta)\big),
+```
 
-with $\beta = 1.0$. Because $\left.\frac{\partial}{\partial z}\operatorname{softplus}(\beta z)\right|_{z=0} = \frac{\beta}{2}$, multiplying by $|y_i|\cdot \frac{2 p_{\text{pos}}}{\beta}$ yields $\left.\frac{\partial \mathcal{L}_{\text{NOPO}}}{\partial \log \pi_\theta(y_{i,t})}\right|_{\pi_\theta = \pi_0} = +\frac{p_{\text{pos}}(g_i)}{B \cdot L_{\max}}$ on every verified negative token—corresponding to effective negative advantage $A^{\text{eff}}_i = -p_{\text{pos}}(g_i)$, **identically scale-matched** to Dr.GRPO's $\hat{A}_i = 0 - p_{\text{pos}}(g_i)$ at initialization with identical constant-denominator normalization $B \cdot L_{\max}$!
+with $\beta = 1.0$. Because $\left.\frac{\partial}{\partial z}\mathrm{softplus}(\beta z)\right|_{z=0} = \frac{\beta}{2}$, multiplying by $|y_i|\cdot \frac{2 p_{\text{pos}}}{\beta}$ yields $\left.\frac{\partial \mathcal{L}_{\text{NOPO}}}{\partial \log \pi_\theta(y_{i,t})}\right|_{\pi_\theta = \pi_0} = +\frac{p_{\text{pos}}(g_i)}{B \cdot L_{\max}}$ on every verified negative token—corresponding to effective negative advantage $A^{\text{eff}}_i = -p_{\text{pos}}(g_i)$, **identically scale-matched** to Dr.GRPO's $\hat{A}_i = 0 - p_{\text{pos}}(g_i)$ at initialization with identical constant-denominator normalization $B \cdot L_{\max}$!
 
 **Spec-Disjoint Dual Sampling & Controls.**
 - **`Popperian-Dual (Syn+Ref)`:** Draws 8 prompts/step strictly from `train_syn` (400 specs) for $\mathcal{T}_{\text{syn}}$ and 8 prompts/step strictly from `train_ref` (400 specs) for $\mathcal{T}_{\text{ref}}(\text{narrow})$—strictly zero shared specs across orientations during training.
