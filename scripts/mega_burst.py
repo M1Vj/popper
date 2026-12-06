@@ -334,8 +334,8 @@ def main() -> int:
     parser.add_argument("--gpu", default="L4", choices=["H100", "G4", "A100", "L4", "T4"])
     parser.add_argument(
         "--gpu-pool",
-        default="A100,L4",
-        help="Comma-separated GPU pool passed to colab_lease.py (default 'A100,L4' skips unavailable H100/G4; '' disables override).",
+        default="G4,A100,L4",
+        help="Comma-separated GPU pool passed to colab_lease.py (default 'G4,A100,L4'; '' disables override).",
     )
     parser.add_argument("--wait-timeout-sec", type=int, default=7200)
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
@@ -536,9 +536,9 @@ def main() -> int:
                 print(f"[{args.worker_name}] Upgrading GPU request from T4 -> L4 for remaining bf16/3B jobs.", flush=True)
                 args.gpu = "L4"
             elif rc == 3 and args.gpu == "L4":
-                print(f"[{args.worker_name}] Upgrading GPU request from L4 -> A100 for remaining 100-step RLVR jobs.", flush=True)
+                print(f"[{args.worker_name}] Upgrading GPU request from L4 -> G4,A100 for remaining 100-step RLVR jobs.", flush=True)
                 args.gpu = "A100"
-                args.gpu_pool = "A100"
+                args.gpu_pool = "G4,A100"
             time.sleep(5.0)
         finally:
             try:
