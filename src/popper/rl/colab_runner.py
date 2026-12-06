@@ -1541,12 +1541,12 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = 4
         logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
-        # NVIDIA L4 (22 GB, bf16): 1.5B uses 128 rollout/eval (single pass per RLVR step -> ~1.7x faster
-        # weight-bandwidth utilization, with automatic OOM backoff); 3B/4B stays at 64.
-        # gradient_checkpointing keeps peak VRAM ~13-15 GB/22 GB safely across all 1.5B & 3B/4B arms!
+        # NVIDIA L4 (22 GB, bf16): 1.5B rollout uses 128 and inference-only eval uses 256
+        # (3.1 GB weights + ~3.8 GB KV cache -> ~7.5 GB / 22 GB with auto OOM backoff, ~1.8x faster eval);
+        # 3B/4B stays at 64. gradient_checkpointing keeps peak VRAM ~13-15 GB/22 GB safely!
         gen_bs = min(gen_bs, 128 if is_small_model else 64)
-        eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
-        ref_eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
+        eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 64)
+        ref_eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 64)
         default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 4
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
@@ -1655,8 +1655,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         full32_thresh_sec = 3600.0
         strat100_thresh_sec = 1500.0
     elif is_small_model:
-        # NVIDIA L4 (bf16, 1.5B): never run 60m full200 on L4; strat100 N=32 ~12m (fits base_eval + OOD!), mid60 ~7m
-        eval_reserve_sec = 480.0
+        # NVIDIA L4 (bf16, 1.5B): never run 60m full200 on L4; eval_gen_bs=256 cuts mid60 to ~7-8m,
+        # and 600s reserve guarantees L4 finishes eval safely inside the 3450s lease timeout.
+        eval_reserve_sec = 600.0
         full32_thresh_sec = 3600.0
         strat100_thresh_sec = 900.0
     else:

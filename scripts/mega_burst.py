@@ -160,10 +160,11 @@ def _is_compatible(job: dict) -> bool:
         return False
     if "Qwen3-4B" in model_id and _vram_gb < 22.0:
         return False
-    # Reserve 100-step 3B/4B RLVR for A100/G4/H100 (on L4 3B takes ~135s/step -> only ~9 steps in 21m!);
-    # allow 3B base_eval & 3B falsify_sft on L4+ ONLY (T4 takes ~35m just for 3B harvesting + eval!).
-    if (not _is_fast_gpu) and ("SmolLM3" in model_id or "Qwen3-4B" in model_id):
-        if arm in ("base_eval", "falsify_sft"):
+    # Reserve ALL 100-step RLVR jobs (1.5B Full-FT & 3B/4B LoRA) for fast high-bandwidth GPUs
+    # (A100/G4/H100, >=36 GB): on L4 (300 GB/s), 100-step RLVR hits wall-guard around step 59!
+    # L4 cleanly runs phase0, base_eval, falsify_sft (1.5B & 3B), and 60-step spurious_reward in 1 lease.
+    if not _is_fast_gpu:
+        if arm in ("base_eval", "falsify_sft", "spurious_reward"):
             return _is_l4_or_better
         return False
     return True
@@ -296,6 +297,12 @@ def _is_t4_compatible_host(job: dict[str, Any]) -> bool:
     return job.get("arm", "") == "phase0_calibration"
 
 
+def _is_l4_compatible_host(job: dict[str, Any]) -> bool:
+    # L4 (22 GB, 300 GB/s) cleanly finishes phase0, base_eval, falsify_sft, and 60-step spurious_reward
+    # in one lease; 100-step RLVR requires A100/G4/H100 (>=36 GB) to complete >=80-100 steps cleanly.
+    return job.get("arm", "") in ("phase0_calibration", "base_eval", "falsify_sft", "spurious_reward")
+
+
 def _is_manifest_complete(job: dict[str, Any]) -> bool:
     """Return True only if verified manifest exists and completed actual training (>=80% steps or >=1 SFT epoch)."""
     mp = MANIFEST_DIR / _manifest_filename_for_job(job)
@@ -389,12 +396,32 @@ def main() -> int:
             print(f"[{args.worker_name}] ALL {len(args.queue)} jobs completed! Exiting cleanly.", flush=True)
             return 0
 
-        # Auto-upgrade requested GPU floor BEFORE acquiring a slot if no T4-compatible jobs remain
+        # Auto-upgrade requested GPU floor BEFORE acquiring a slot if no lower-tier-compatible jobs remain
         req_gpu = args.gpu
         if req_gpu == "T4" and not any(_is_t4_compatible_host(j) for j in pending):
             req_gpu = "L4"
             args.gpu = "L4"
             print(f"[{args.worker_name}] All T4-compatible jobs done; upgrading GPU floor to L4.", flush=True)
+
+        req_pool = args.gpu_pool
+        if req_gpu != "T4" and not any(_is_l4_compatible_host(j) for j in pending):
+            if req_gpu == "L4":
+                req_gpu = "A100"
+                args.gpu = "A100"
+                print(
+                    f"[{args.worker_name}] All L4-compatible jobs done; upgrading GPU floor to A100.",
+                    flush=True,
+                )
+            if req_pool:
+                fast_tiers = [t.strip() for t in req_pool.split(",") if t.strip().upper() in ("A100", "G4", "H100")]
+                new_pool = ",".join(fast_tiers) if fast_tiers else "A100"
+                if new_pool != req_pool:
+                    print(
+                        f"[{args.worker_name}] Narrowing --gpu-pool {req_pool} -> {new_pool} (fast-GPU RLVR only).",
+                        flush=True,
+                    )
+                    req_pool = new_pool
+                    args.gpu_pool = new_pool
 
         round_num += 1
         round_t0 = time.time()
@@ -439,8 +466,8 @@ def main() -> int:
                 "--wait-timeout-sec",
                 str(args.wait_timeout_sec),
             ]
-            if args.gpu_pool and req_gpu != "T4":
-                cmd.extend(["--gpu-pool", args.gpu_pool])
+            if req_pool and req_gpu != "T4":
+                cmd.extend(["--gpu-pool", req_pool])
             print(
                 f"[{args.worker_name}] ROUND {round_num}/{args.max_rounds} on {req_gpu} "
                 f"(session={session_name}, pending={len(pending)}: {[j['run_id'] for j in pending[:4]]})",
@@ -507,6 +534,10 @@ def main() -> int:
             if rc == 3 and args.gpu == "T4":
                 print(f"[{args.worker_name}] Upgrading GPU request from T4 -> L4 for remaining bf16/3B jobs.", flush=True)
                 args.gpu = "L4"
+            elif rc == 3 and args.gpu == "L4":
+                print(f"[{args.worker_name}] Upgrading GPU request from L4 -> A100 for remaining 100-step RLVR jobs.", flush=True)
+                args.gpu = "A100"
+                args.gpu_pool = "A100"
             time.sleep(5.0)
         finally:
             try:
