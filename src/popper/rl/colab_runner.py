@@ -1550,10 +1550,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 4
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
-        # A100-40GB: 128 rollout / 128 eval; gradient_checkpointing keeps peak VRAM ~16-20 GB/40 GB!
+        # A100-40GB: 128 rollout / 256 eval (inference-only w/ auto OOM backoff); grad_ckpt keeps peak train ~16-20 GB!
         gen_bs = min(gen_bs, 128)
-        eval_gen_bs = min(eval_gen_bs, 128)
-        ref_eval_gen_bs = min(eval_gen_bs, 128)
+        eval_gen_bs = min(eval_gen_bs, 256)
+        ref_eval_gen_bs = min(eval_gen_bs, 256)
         default_micro_bs = (8 if arm == "nopo" else 12) if is_small_model else (8 if use_lora else 4)
         logprob_chunk_tokens = 128
     else:
