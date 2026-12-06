@@ -1550,13 +1550,17 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 4
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
-        # A100-40GB: 128 rollout / 256 eval (inference-only w/ auto OOM backoff); grad_ckpt keeps peak train ~16-20 GB!
+        # A100-40GB: 1.5B uses 512 inference-only eval (~20 GB/39.5 GB w/ auto OOM backoff -> ~1.6x faster
+        # P0-G5 mid60 checkpoints so 100 steps + 4 mid-ckpts + OOD finish cleanly in 1 lease!); 3B/4B uses 256.
         gen_bs = min(gen_bs, 128)
-        eval_gen_bs = min(eval_gen_bs, 256)
-        ref_eval_gen_bs = min(eval_gen_bs, 256)
+        eval_gen_bs = max(eval_gen_bs, 512) if is_small_model else min(eval_gen_bs, 256)
+        eval_gen_bs = min(eval_gen_bs, 512 if is_small_model else 256)
+        ref_eval_gen_bs = eval_gen_bs
         default_micro_bs = (8 if arm == "nopo" else 12) if is_small_model else (8 if use_lora else 4)
         logprob_chunk_tokens = 128
     else:
+        if is_small_model:
+            eval_gen_bs = max(eval_gen_bs, 512)
         ref_eval_gen_bs = eval_gen_bs
         default_micro_bs = 16
         logprob_chunk_tokens = 128
@@ -1645,8 +1649,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     # Hardware-calibrated eval reserves (calibrated to live empirical T4/L4/A100 timings!)
     # so NO hardware tier ever overruns Colab's 2700s timeout, while ALWAYS preserving exact pass@32 (N=32)!
     if vram_gb >= 36.0:
-        # A100/G4/H100 (parallel spawn Z3 + eval_gen_bs=256 cuts mid60 eval to ~4-6m!)
-        eval_reserve_sec = 540.0
+        # A100/G4/H100 (parallel spawn Z3 + eval_gen_bs=512 cuts 1.5B mid60 eval to ~3.5m; 3B/4B ~5-6m!)
+        eval_reserve_sec = 420.0 if is_small_model else 540.0
         full32_thresh_sec = 2100.0
         strat100_thresh_sec = 1050.0
     elif vram_gb < 22.0:
