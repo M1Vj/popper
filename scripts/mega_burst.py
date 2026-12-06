@@ -345,6 +345,16 @@ def main() -> int:
         return 2
 
     MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
+    # Pin TMPDIR to a durable gitignored repo-local directory so detached workers and
+    # colab_api.sync_dir survive parent harness restarts that wipe ephemeral session TMPDIRs.
+    durable_tmp = REPO_ROOT / ".colab_logs" / "_tmp"
+    durable_tmp.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(durable_tmp)
+    os.environ["TEMP"] = str(durable_tmp)
+    os.environ["TMP"] = str(durable_tmp)
+    tempfile.tempdir = str(durable_tmp)
+    child_env = os.environ.copy()
+
     job_map = _build_full_job_map(_git_sha(), max_completion_tokens=args.max_completion_tokens)
 
     for rid in args.queue:
@@ -368,6 +378,8 @@ def main() -> int:
 
     round_num = 0
     while round_num < args.max_rounds:
+        durable_tmp.mkdir(parents=True, exist_ok=True)
+        job_map = _build_full_job_map(_git_sha(), max_completion_tokens=args.max_completion_tokens)
         pending = [
             job_map[rid]
             for rid in args.queue
@@ -393,7 +405,11 @@ def main() -> int:
 
         script_src = _make_remote_burst_script(pending, burst_limit_sec=args.burst_limit_sec)
         with tempfile.NamedTemporaryFile(
-            "w", suffix=f"_{args.worker_name}_r{round_num}.py", delete=False, encoding="utf-8"
+            "w",
+            dir=str(durable_tmp),
+            suffix=f"_{args.worker_name}_r{round_num}.py",
+            delete=False,
+            encoding="utf-8",
         ) as tf:
             tf.write(script_src)
             script_path = tf.name
@@ -441,6 +457,7 @@ def main() -> int:
                     stderr=subprocess.STDOUT,
                     text=True,
                     bufsize=1,
+                    env=child_env,
                 )
                 active_child[0] = p
                 assert p.stdout is not None
