@@ -1623,9 +1623,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             p.requires_grad_(False)
         print(f"[popper] Loaded frozen ref_model on device_map={ref_device_map}")
 
-    # Disable KV cache during training; ALWAYS enable gradient checkpointing when VRAM < 70 GB
-    # (Full-FT 1.5B w/o grad_ckpt hits 39.5 GB OOM on A100-40GB at micro_bs=12; with grad_ckpt peaks ~12-18 GB!).
-    use_grad_ckpt = vram_gb < 70.0
+    # Disable KV cache during training; enable gradient checkpointing for Full-FT when VRAM < 70 GB
+    # (Full-FT 1.5B w/o grad_ckpt hits 39.5 GB OOM on A100-40GB; LoRA on A100-40GB uses ~16-22 GB w/o
+    # grad_ckpt and has automatic micro_bs halving OOM backoff, cutting LoRA train step time ~2x!).
+    use_grad_ckpt = (vram_gb < 70.0) and not (use_lora and vram_gb >= 36.0)
     if arm != "base_eval":
         model.config.use_cache = False
         if use_grad_ckpt:
@@ -1644,8 +1645,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     # Hardware-calibrated eval reserves (calibrated to live empirical T4/L4/A100 timings!)
     # so NO hardware tier ever overruns Colab's 2700s timeout, while ALWAYS preserving exact pass@32 (N=32)!
     if vram_gb >= 36.0:
-        # A100/G4/H100 (measured live on A100-40GB: full200 N=32 ~35m [fits base_eval!], strat100 N=32 ~16m, mid60 N=32 ~9.5m)
-        eval_reserve_sec = 660.0
+        # A100/G4/H100 (parallel spawn Z3 + eval_gen_bs=256 cuts mid60 eval to ~4-6m!)
+        eval_reserve_sec = 540.0
         full32_thresh_sec = 2100.0
         strat100_thresh_sec = 1050.0
     elif vram_gb < 22.0:

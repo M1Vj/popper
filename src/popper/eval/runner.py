@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import json
+import multiprocessing
+import os
 import re
 import textwrap
 from typing import Any, Sequence
@@ -22,11 +25,19 @@ from popper.rl.prompts import (
 from popper.rl.dr_grpo import verify_joint_exec
 
 
+def _verify_z3_synthesis_task(task: tuple[SpecItem, str]) -> tuple[bool, bool]:
+    """Top-level picklable worker for CUDA-safe spawn ProcessPoolExecutor Z3 grading."""
+    spec, comp = task
+    res = verify_synthesis(spec, comp)
+    return bool(res.passed), bool(res.used_fallback)
+
+
 def evaluate_z3spec_synthesis_completions(
     specs: Sequence[SpecItem],
     completions_per_spec: Sequence[Sequence[str]],
     *,
     ks: Sequence[int] = (1, 4, 16, 32),
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Grade N-sample synthesis completions on Z3Spec with full fallback telemetry."""
     if len(specs) != len(completions_per_spec):
@@ -37,21 +48,58 @@ def evaluate_z3spec_synthesis_completions(
     total_evals = 0
     total_fallbacks = 0
 
-    for spec, comps in zip(specs, completions_per_spec):
+    # Deduplicate (spec_idx, extracted_code) pairs across all specs before Z3 verification
+    unique_keys: list[tuple[int, str]] = []
+    unique_tasks: list[tuple[SpecItem, str]] = []
+    seen_task_idx: dict[tuple[int, str], int] = {}
+    comp_key_lists: list[list[tuple[int, str]]] = []
+    for s_idx, (spec, comps) in enumerate(zip(specs, completions_per_spec)):
+        row_keys: list[tuple[int, str]] = []
+        for comp in comps:
+            key = (s_idx, extract_python_code(comp).strip())
+            row_keys.append(key)
+            if key not in seen_task_idx:
+                seen_task_idx[key] = len(unique_tasks)
+                unique_keys.append(key)
+                unique_tasks.append((spec, comp))
+        comp_key_lists.append(row_keys)
+
+    n_workers = (
+        int(max_workers)
+        if max_workers is not None
+        else min(8, max(1, (os.cpu_count() or 1)))
+    )
+    results_map: dict[tuple[int, str], tuple[bool, bool]] = {}
+    if n_workers >= 2 and len(unique_tasks) >= 32:
+        try:
+            mp_ctx = multiprocessing.get_context("spawn")
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=n_workers, mp_context=mp_ctx
+            ) as ex:
+                chunksize = max(1, len(unique_tasks) // (n_workers * 4))
+                for key, outcome in zip(
+                    unique_keys,
+                    ex.map(_verify_z3_synthesis_task, unique_tasks, chunksize=chunksize),
+                ):
+                    results_map[key] = outcome
+        except Exception:
+            results_map.clear()
+
+    if len(results_map) != len(unique_tasks):
+        for key, task in zip(unique_keys, unique_tasks):
+            if key not in results_map:
+                results_map[key] = _verify_z3_synthesis_task(task)
+
+    for spec, row_keys in zip(specs, comp_key_lists):
         verdicts: list[int] = []
         fb_count = 0
-        code_cache: dict[str, Any] = {}
-        for comp in comps:
-            key = extract_python_code(comp).strip()
-            res = code_cache.get(key)
-            if res is None:
-                res = verify_synthesis(spec, comp)
-                code_cache[key] = res
+        for key in row_keys:
+            passed, used_fallback = results_map[key]
             total_evals += 1
-            if res.used_fallback:
+            if used_fallback:
                 total_fallbacks += 1
                 fb_count += 1
-            verdicts.append(1 if res.passed else 0)
+            verdicts.append(1 if passed else 0)
         c = sum(verdicts)
         counts_correct.append(c)
         per_item[spec.spec_id] = {
