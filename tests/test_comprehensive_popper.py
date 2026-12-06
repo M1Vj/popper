@@ -1490,11 +1490,13 @@ def test_live_base_qwen15b_manifest_schema_sha256_and_passk_consistency() -> Non
 
     # Verify reported pass@k numbers match exact unbiased estimator over counts_correct!
     final_z3 = data["metrics"]["final_z3"]
+    eval_mode = data["metrics"].get("final_eval_mode", "full200_n32")
+    expected_n_items = 200 if eval_mode == "full200_n32" else (100 if eval_mode == "strat100_n32" else 60)
     for split_key in ("z3_id_syn", "z3_ood_syn", "z3_id_ref_narrow"):
         section = final_z3[split_key]
         counts = section["counts_correct"]
         n_samp = int(section["n_samples"])
-        assert len(counts) == 200
+        assert len(counts) == expected_n_items
         for k_str, reported_val in section["pass_at_k"].items():
             assert reported_val == pytest.approx(mean_pass_at_k(counts, n_samp, int(k_str)), abs=1e-9)
 

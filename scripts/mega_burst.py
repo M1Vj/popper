@@ -103,10 +103,9 @@ _vram_gb = (
 _use_bf16 = torch.cuda.is_available() and (torch.cuda.get_device_capability(0)[0] >= 8)
 _is_fast_gpu = _vram_gb >= 36.0  # A100 / H100 / G4 (high bandwidth!)
 _is_l4_or_better = _vram_gb >= 22.0 and _use_bf16
-if not _is_fast_gpu:
-    # Give L4 bursts up to 51 min (3060s, safely inside 3450s timeout & 60m token expiry)
-    # so 1.5B Full-FT RLVR reaches 85-100 steps + mid60 final eval in a single L4 lease!
-    _BURST_LIMIT = max(_BURST_LIMIT, 3060)
+# Allow up to 51 min (3060s, safely inside 3450s timeout & 60m Colab token expiry) on BOTH
+# L4 and A100/G4/H100 so 100-step 1.5B Full-FT & 3B/4B LoRA RLVR finish cleanly in 1 lease!
+_BURST_LIMIT = max(_BURST_LIMIT, 3060)
 print(
     f"[mega-burst] Live GPU={{_gpu_name}} VRAM={{_vram_gb}}GB bf16={{_use_bf16}} "
     f"fast={{_is_fast_gpu}} l4+={{_is_l4_or_better}} limit={{_BURST_LIMIT}}s setup_sec={{time.monotonic()-_t0:.1f}}",
