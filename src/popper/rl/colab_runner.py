@@ -1649,8 +1649,8 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     # Hardware-calibrated eval reserves (calibrated to live empirical T4/L4/A100 timings!)
     # so NO hardware tier ever overruns Colab's 2700s timeout, while ALWAYS preserving exact pass@32 (N=32)!
     if vram_gb >= 36.0:
-        # A100/G4/H100 (parallel spawn Z3 + eval_gen_bs=512 cuts 1.5B mid60 eval to ~3.5m; 3B/4B ~5-6m!)
-        eval_reserve_sec = 420.0 if is_small_model else 540.0
+        # A100/G4/H100 (parallel spawn Z3 + eval_gen_bs=512 cuts 1.5B mid60 eval to ~3.4m; 3B/4B ~5m!)
+        eval_reserve_sec = 360.0 if is_small_model else 500.0
         full32_thresh_sec = 2100.0
         strat100_thresh_sec = 1050.0
     elif vram_gb < 22.0:
@@ -1798,7 +1798,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         write_verified_manifest(out_path, manifest)
 
         ood_pub: dict[str, Any] = {}
-        if run_public_ood and guard.remaining_sec >= 240.0:
+        if run_public_ood and guard.remaining_sec >= 120.0:
             ood_pub = _eval_public_ood_benchmarks(
                 model,
                 tokenizer,
@@ -2008,7 +2008,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         write_verified_manifest(out_path, manifest)
 
         ood_pub = {}
-        if run_public_ood and guard.remaining_sec >= 240.0:
+        if run_public_ood and guard.remaining_sec >= 120.0:
             ood_pub = _eval_public_ood_benchmarks(
                 model,
                 tokenizer,
@@ -2602,7 +2602,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     write_verified_manifest(out_path, manifest)
 
     ood_pub: dict[str, Any] = dict(pyrefute_pre_ood)
-    if run_public_ood and guard.remaining_sec >= 240.0:
+    if run_public_ood and guard.remaining_sec >= 120.0:
         rem_ood_keys = (
             ("cruxeval_i", "cruxeval_o", "humaneval_plus", "mbpp_plus")
             if "pyrefute_test_syn" in pyrefute_pre_ood
