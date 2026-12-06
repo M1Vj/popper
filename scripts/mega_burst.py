@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -323,6 +324,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="POPPER v2.1 GPU-Aware Atomic Mega-Burst Runner")
     parser.add_argument("--worker-name", required=True, help="Short worker identifier (e.g. wA-b1s42).")
     parser.add_argument("--gpu", default="L4", choices=["H100", "G4", "A100", "L4", "T4"])
+    parser.add_argument(
+        "--gpu-pool",
+        default="G4,A100,L4",
+        help="Comma-separated GPU pool passed to colab_lease.py (default 'G4,A100,L4' skips unavailable H100; '' disables override).",
+    )
+    parser.add_argument("--wait-timeout-sec", type=int, default=7200)
     parser.add_argument("--queue", nargs="+", required=True, help="Ordered disjoint list of run_ids.")
     parser.add_argument("--max-completion-tokens", type=int, default=512)
     parser.add_argument("--max-rounds", type=int, default=40)
@@ -344,6 +351,20 @@ def main() -> int:
         if rid not in job_map:
             sys.stderr.write(f"Error: unknown run_id in --queue: {rid}\n")
             return 2
+
+    active_child: list[subprocess.Popen[str] | None] = [None]
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        child = active_child[0]
+        if child is not None and child.poll() is None:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
 
     round_num = 0
     while round_num < args.max_rounds:
@@ -399,7 +420,11 @@ def main() -> int:
                 str(MANIFEST_DIR),
                 "--timeout",
                 "3450",
+                "--wait-timeout-sec",
+                str(args.wait_timeout_sec),
             ]
+            if args.gpu_pool and req_gpu != "T4":
+                cmd.extend(["--gpu-pool", args.gpu_pool])
             print(
                 f"[{args.worker_name}] ROUND {round_num}/{args.max_rounds} on {req_gpu} "
                 f"(session={session_name}, pending={len(pending)}: {[j['run_id'] for j in pending[:4]]})",
@@ -417,6 +442,7 @@ def main() -> int:
                     text=True,
                     bufsize=1,
                 )
+                active_child[0] = p
                 assert p.stdout is not None
                 for line in p.stdout:
                     lf.write(line)
@@ -436,6 +462,7 @@ def main() -> int:
                     ):
                         print(f"[{args.worker_name}] {line.rstrip()}", flush=True)
                 rc = p.wait()
+                active_child[0] = None
             stdout_full = "".join(captured_lines)
             new_files = sorted(
                 [
