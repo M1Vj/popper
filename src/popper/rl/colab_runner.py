@@ -1659,16 +1659,17 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         full32_thresh_sec = 3600.0
         strat100_thresh_sec = 1500.0
     elif is_small_model:
-        # NVIDIA L4 (bf16, 1.5B): never run 60m full200 on L4; eval_gen_bs=256 cuts mid60 to ~7-8m,
-        # and 600s reserve guarantees L4 finishes eval safely inside the 3450s lease timeout.
-        eval_reserve_sec = 600.0
+        # NVIDIA L4 (bf16, 1.5B): empirically id_syn strat100=660s -> full strat100 ~1550s, mid60 ~880s.
+        # Reserve 900s for mid60 and require >=1850s for strat100 so SFT/spurious never timeout mid-eval
+        # while base_eval (starting with ~3000s) still gets strat100 cleanly!
+        eval_reserve_sec = 900.0
         full32_thresh_sec = 3600.0
-        strat100_thresh_sec = 900.0
+        strat100_thresh_sec = 1850.0
     else:
-        # NVIDIA L4 (bf16, 3B/4B): strat100 N=32 ~18m, mid60 N=32 ~11m
-        eval_reserve_sec = 720.0
+        # NVIDIA L4 (bf16, 3B/4B): strat100 N=32 ~2000s, mid60 N=32 ~1100s
+        eval_reserve_sec = 1100.0
         full32_thresh_sec = 3600.0
-        strat100_thresh_sec = 1200.0
+        strat100_thresh_sec = 2200.0
 
     def _run_guarded_final_eval(include_extra: bool) -> tuple[dict[str, Any], dict[str, Any]]:
         """Run final Z3Spec eval, keeping exact pass@32 (N=32) across full200 / strat100 / mid60 tiers."""
