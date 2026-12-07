@@ -1626,10 +1626,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             p.requires_grad_(False)
         print(f"[popper] Loaded frozen ref_model on device_map={ref_device_map}")
 
-    # Disable KV cache during training; enable gradient checkpointing for Full-FT when VRAM < 70 GB
-    # (Full-FT 1.5B w/o grad_ckpt hits 39.5 GB OOM on A100-40GB; LoRA on A100-40GB uses ~16-22 GB w/o
-    # grad_ckpt and has automatic micro_bs halving OOM backoff, cutting LoRA train step time ~2x!).
-    use_grad_ckpt = (vram_gb < 70.0) and not (use_lora and vram_gb >= 36.0)
+    # Disable KV cache during training; enable gradient checkpointing whenever VRAM < 70 GB
+    # (A100-40GB OOMs / hits CUBLAS_STATUS_ALLOC_FAILED without grad_ckpt on both Full-FT 1.5B and
+    # LoRA 3B/4B at micro_bs=4..8; G4 95 GB & H100 80 GB safely disable grad_ckpt!).
+    use_grad_ckpt = vram_gb < 70.0
     if arm != "base_eval":
         model.config.use_cache = False
         if use_grad_ckpt:
@@ -1938,7 +1938,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                     ep_losses.append(float(loss.item()))
                     i += len(chunk)
                 except RuntimeError as exc:
-                    if "out of memory" in str(exc).lower() and sft_bs > 1:
+                    if ("out of memory" in str(exc).lower() or "cublas_status_alloc_failed" in str(exc).lower()) and sft_bs > 1:
                         sft_bs = max(1, sft_bs // 2)
                         optimizer.zero_grad(set_to_none=True)
                         if torch.cuda.is_available():
@@ -2368,7 +2368,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                     did_backward = True
                 break
             except RuntimeError as exc:
-                if "out of memory" in str(exc).lower() and micro_bs > 1:
+                if ("out of memory" in str(exc).lower() or "cublas_status_alloc_failed" in str(exc).lower()) and micro_bs > 1:
                     micro_bs = max(1, micro_bs // 2)
                     optimizer.zero_grad(set_to_none=True)
                     if torch.cuda.is_available():
