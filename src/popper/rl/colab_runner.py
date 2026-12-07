@@ -1541,12 +1541,11 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         default_micro_bs = 4
         logprob_chunk_tokens = 128
     elif vram_gb < 36.0:
-        # NVIDIA L4 (22 GB, bf16): 1.5B rollout uses 128 and inference-only eval uses 256
-        # (3.1 GB weights + ~3.8 GB KV cache -> ~7.5 GB / 22 GB with auto OOM backoff, ~1.8x faster eval);
-        # 3B/4B stays at 64. gradient_checkpointing keeps peak VRAM ~13-15 GB/22 GB safely!
+        # NVIDIA L4 (22 GB, bf16): 1.5B rollout=128, syn eval=256 (verified 0-OOM across 3200/3200),
+        # ref eval=128 (longer ref prompts OOM at 256 on 22 GB); 3B/4B stays at 64.
         gen_bs = min(gen_bs, 128 if is_small_model else 64)
         eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 64)
-        ref_eval_gen_bs = min(eval_gen_bs, 256 if is_small_model else 64)
+        ref_eval_gen_bs = min(eval_gen_bs, 128 if is_small_model else 64)
         default_micro_bs = (4 if arm == "nopo" else 6) if is_small_model else 4
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
