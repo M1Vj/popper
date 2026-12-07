@@ -557,3 +557,28 @@ def test_z3_rejects_tuple_in_scalar_arithmetic_without_crash() -> None:
     assert not res2.passed, res2
 
 
+def test_z3_nested_loop_step_cap_prevents_lowering_hang() -> None:
+    """Nested bounded loops with symbolic branches must abort Z3 lowering quickly and fall back cleanly."""
+    import time
+
+    dom_lia = DomainBox(("a", "b"), (-16, -16), (15, 15), logic="QF_LIA")
+    spec = SpecItem("nested_loop_guard", "test", "unit", "solve", dom_lia, "add", "def solve(a, b):\n    return a + b\n", 1)
+    cand_nested = (
+        "def solve(a, b):\n"
+        "    s = a\n"
+        "    for i in range(32):\n"
+        "        for j in range(32):\n"
+        "            if s > b:\n"
+        "                s = s - 1\n"
+        "            else:\n"
+        "                s = s + 1\n"
+        "    return s\n"
+    )
+    t0 = time.perf_counter()
+    res = verify_synthesis(spec, cand_nested)
+    dt = time.perf_counter() - t0
+    assert dt < 3.0, f"Nested loop took too long: {dt:.2f}s"
+    assert not res.passed and res.used_fallback, res
+
+
+

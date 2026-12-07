@@ -610,6 +610,8 @@ class _Z3Lowerer:
         self._fresh_counter = 0
         self._helpers: dict[str, ast.FunctionDef] = {}
         self._call_depth = 0
+        self._lower_steps = 0
+        self._max_lower_steps = 256
         self._expr_raise_stack: list[list[z3.BoolRef]] = [[]]
         self._z3_false: z3.BoolRef = z3.BoolVal(False)
         self._z3_true: z3.BoolRef = z3.BoolVal(True)
@@ -619,6 +621,11 @@ class _Z3Lowerer:
     def _fresh_int(self, prefix: str) -> z3.ArithRef:
         self._fresh_counter += 1
         return z3.Int(f"__{self.var_prefix}_{prefix}_{self._fresh_counter}")
+
+    def _tick_lower(self) -> None:
+        self._lower_steps += 1
+        if self._lower_steps > self._max_lower_steps:
+            raise UnsupportedASTError(f"Z3 lowering exceeded {self._max_lower_steps} symbolic steps")
 
     def _const(self, val: int) -> Any:
         if self.logic == "QF_BV":
@@ -748,6 +755,7 @@ class _Z3Lowerer:
         pairs: list[tuple[Any, z3.BoolRef]] = []
         child_env = dict(env)
         for iv in seq:
+            self._tick_lower()
             child_env[gen.target.id] = iv
             cond: z3.BoolRef = z3.BoolVal(True)
             skip_item = False
@@ -1374,6 +1382,7 @@ class _Z3Lowerer:
         ret_val: Any,
     ) -> tuple[dict[str, Any], z3.BoolRef, z3.BoolRef, Any]:
         for stmt in stmts:
+            self._tick_lower()
             exited = self._or(returned, raised)
             if z3.is_true(exited):
                 break
@@ -1506,6 +1515,7 @@ class _Z3Lowerer:
             if isinstance(node, ast.FunctionDef) and node.name != fn.name
         }
         self._call_depth = 0
+        self._lower_steps = 0
         self._expr_raise_stack = [[]]
         params = [a.arg for a in fn.args.args]
         if len(params) != len(z3_vars):
@@ -1642,14 +1652,15 @@ def verify_synthesis(
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
                 constraints.append(v >= z3.BitVecVal(lo, internal_bv_width))
                 constraints.append(v <= z3.BitVecVal(hi, internal_bv_width))
-            solver = z3.Then("simplify", "solve-eqs", "qfbv").solver()
+            solver = z3.TryFor(z3.Then("simplify", "solve-eqs", "qfbv"), z3_timeout_ms).solver()
         else:
             z3_vars = [z3.Int(name) for name in domain.param_names]
             for v, lo, hi in zip(z3_vars, domain.lows, domain.highs):
                 constraints.append(v >= lo)
                 constraints.append(v <= hi)
-            solver = z3.Then("simplify", "solve-eqs", "smt").solver()
+            solver = z3.TryFor(z3.Then("simplify", "solve-eqs", "smt"), z3_timeout_ms).solver()
         solver.set("timeout", z3_timeout_ms)
+        solver.set("rlimit", 5_000_000)
 
         ref_lowerer = _Z3Lowerer(domain, var_prefix="ref")
         ref_out, ref_ret = ref_lowerer.lower_function(spec.reference_code, z3_vars, spec.entry_point)
@@ -1668,9 +1679,10 @@ def verify_synthesis(
             solver2 = (
                 z3.SolverFor("QF_BV")
                 if domain.logic == "QF_BV"
-                else z3.Then("simplify", "solve-eqs", "qfnia").solver()
+                else z3.TryFor(z3.Then("simplify", "solve-eqs", "qfnia"), z3_timeout_ms).solver()
             )
             solver2.set("timeout", z3_timeout_ms)
+            solver2.set("rlimit", 5_000_000)
             solver2.add(*constraints)
             status = solver2.check()
             if status != z3.unknown:
