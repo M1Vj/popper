@@ -1669,10 +1669,11 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         full32_thresh_sec = 3600.0
         strat100_thresh_sec = 1850.0
     else:
-        # NVIDIA L4 (bf16, 3B/4B): strat100 N=32 ~2000s, mid60 N=32 ~1100s
+        # NVIDIA L4 (bf16, 3B/4B): empirically 4B id_syn strat100=1364s -> full strat100 ~3450s (> 3060s limit!),
+        # whereas mid60 N=32/8 completes in ~2050s (~34 min) leaving ~17 min for public_ood cleanly!
         eval_reserve_sec = 1100.0
         full32_thresh_sec = 3600.0
-        strat100_thresh_sec = 2200.0
+        strat100_thresh_sec = 3600.0
 
     def _run_guarded_final_eval(include_extra: bool) -> tuple[dict[str, Any], dict[str, Any]]:
         """Run final Z3Spec eval, keeping exact pass@32 (N=32) across full200 / strat100 / mid60 tiers."""
