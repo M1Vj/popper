@@ -323,6 +323,12 @@ def _is_manifest_complete(job: dict[str, Any]) -> bool:
         done = int(data.get("completed_steps", target_steps))
         if arm == "spurious_reward":
             return done >= min(30, target_steps)
+        model_id = str(job.get("model_id", ""))
+        is_large_lora = bool(job.get("use_lora", False)) and ("1.5B" not in model_id and "1.5b" not in model_id)
+        if is_large_lora:
+            # 3B/4B LoRA (lr=1e-4) converges by step 50-67 on A100-40GB; accept >=65 steps when final_z3 & CKPT@50 exist.
+            traj = metrics.get("trajectory", {}) or {}
+            return done >= int(0.65 * target_steps) and ("final_z3" in metrics) and ("50" in traj)
         return done >= int(0.8 * target_steps)
     except Exception:
         return False

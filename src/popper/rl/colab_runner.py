@@ -1550,17 +1550,16 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         logprob_chunk_tokens = 64 if is_small_model else 128
     elif vram_gb < 48.0:
         # A100-40GB: 1.5B uses 640 inference-only eval (1920/640 = 3 exact batches, ~16 GB/39.5 GB w/ auto
-        # OOM backoff -> saves 1 full pass on every P0-G5 mid60 eval!); ref_narrow (480) fits in 1 batch at 512.
+        # OOM backoff); 3B/4B GQA uses 512 (1920/512 = 4 batches vs 8 at 256, ~24.5 GB/39.5 GB w/ auto OOM backoff).
         gen_bs = min(gen_bs, 128)
-        eval_gen_bs = max(eval_gen_bs, 640) if is_small_model else min(eval_gen_bs, 256)
-        eval_gen_bs = min(eval_gen_bs, 640 if is_small_model else 256)
-        ref_eval_gen_bs = min(eval_gen_bs, 512 if is_small_model else 256)
+        eval_gen_bs = max(eval_gen_bs, 640) if is_small_model else max(eval_gen_bs, 512)
+        eval_gen_bs = min(eval_gen_bs, 640 if is_small_model else 512)
+        ref_eval_gen_bs = min(eval_gen_bs, 512 if is_small_model else 384)
         default_micro_bs = (8 if arm == "nopo" else 12) if is_small_model else (8 if use_lora else 4)
         logprob_chunk_tokens = 128
     else:
-        if is_small_model:
-            eval_gen_bs = max(eval_gen_bs, 640)
-        ref_eval_gen_bs = min(eval_gen_bs, 512 if is_small_model else 256)
+        eval_gen_bs = max(eval_gen_bs, 640 if is_small_model else 512)
+        ref_eval_gen_bs = min(eval_gen_bs, 512)
         default_micro_bs = 16
         logprob_chunk_tokens = 128
     micro_bs = int(cfg.get("micro_bs", default_micro_bs))
@@ -1651,9 +1650,9 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
         # A100/G4/H100 (live A100 mid60 ~220-247s + 5 public_ood ~210s = ~450s for 1.5B; ~620s for 3B/4B):
         # reserve enough time so A100 runs ALWAYS complete both final_z3 AND public_ood without skipping!
         if run_public_ood:
-            eval_reserve_sec = 480.0 if is_small_model else 650.0
+            eval_reserve_sec = 480.0 if is_small_model else 540.0
         else:
-            eval_reserve_sec = 300.0 if is_small_model else 450.0
+            eval_reserve_sec = 300.0 if is_small_model else 380.0
         full32_thresh_sec = 2100.0
         strat100_thresh_sec = 1050.0
     elif vram_gb < 22.0:
