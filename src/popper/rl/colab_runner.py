@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -397,6 +398,9 @@ def _batch_generate(
             while i < n_prompts:
                 chunk = sorted_prompts[i : i + cur_bs]
                 chunk_modes = sorted_modes[i : i + cur_bs] if sorted_modes is not None else None
+                oom_retry = False
+                enc = None
+                out = None
                 try:
                     enc = tokenizer(
                         chunk,
@@ -429,12 +433,19 @@ def _batch_generate(
                     out = model.generate(**enc, **gen_kwargs)
                 except RuntimeError as exc:
                     if "out of memory" in str(exc).lower() and cur_bs > 1:
+                        traceback.clear_frames(exc.__traceback__)
                         cur_bs = max(1, cur_bs // 2)
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        print(f"[popper] _batch_generate OOM -> backing off batch_size to {cur_bs}", flush=True)
-                        continue
-                    raise
+                        oom_retry = True
+                    else:
+                        raise
+                if oom_retry:
+                    enc = None
+                    out = None
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    print(f"[popper] _batch_generate OOM -> backing off batch_size to {cur_bs}", flush=True)
+                    continue
                 comp_ids = out[:, p_len:]
                 for bi in range(comp_ids.shape[0]):
                     p_mask = enc["attention_mask"][bi] == 1
@@ -1560,7 +1571,7 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
     else:
         eval_gen_bs = max(eval_gen_bs, 640 if is_small_model else 512)
         ref_eval_gen_bs = min(eval_gen_bs, 512)
-        default_micro_bs = 16
+        default_micro_bs = 16 if is_small_model else 8
         logprob_chunk_tokens = 128
     micro_bs = int(cfg.get("micro_bs", default_micro_bs))
     sft_bs = int(cfg.get("sft_bs", micro_bs))
@@ -2302,6 +2313,10 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
             entropies: list[float] = []
             loss_val = 0.0
             did_backward = False
+            oom_retry = False
+            tok_lp = None
+            mask = None
+            loss = None
             try:
                 for start_mb in range(0, n_total, micro_bs):
                     end_mb = min(n_total, start_mb + micro_bs)
@@ -2370,19 +2385,42 @@ def run_job(cfg: dict[str, Any]) -> dict[str, Any]:
                     loss.backward()
                     loss_val += float(loss.item())
                     did_backward = True
+                    tok_lp = None
+                    mask = None
+                    loss = None
                 break
             except RuntimeError as exc:
-                if ("out of memory" in str(exc).lower() or "cublas_status_alloc_failed" in str(exc).lower()) and micro_bs > 1:
+                is_oom = "out of memory" in str(exc).lower() or "cublas_status_alloc_failed" in str(exc).lower()
+                if is_oom and (micro_bs > 1 or not use_grad_ckpt):
+                    # Clear traceback frames BEFORE exiting except so failed forward-pass activations are freed!
+                    traceback.clear_frames(exc.__traceback__)
                     micro_bs = max(1, micro_bs // 2)
-                    optimizer.zero_grad(set_to_none=True)
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    oom_retry = True
+                else:
+                    raise
+            if oom_retry:
+                tok_lp = None
+                mask = None
+                loss = None
+                optimizer.zero_grad(set_to_none=True)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if not use_grad_ckpt and micro_bs <= 4:
+                    use_grad_ckpt = True
+                    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                    if use_lora:
+                        model.enable_input_require_grads()
+                    print(
+                        f"[popper] Training OOM at step {step} -> enabled grad_ckpt, micro_bs={micro_bs} & retrying",
+                        flush=True,
+                    )
+                else:
                     print(
                         f"[popper] Training OOM at step {step} -> backing off micro_bs to {micro_bs} & retrying",
                         flush=True,
                     )
-                    continue
-                raise
+                continue
 
         grad_norm = 0.0
         if did_backward:
