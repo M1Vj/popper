@@ -316,7 +316,7 @@ def _is_manifest_complete(job: dict[str, Any]) -> bool:
         data = json.loads(mp.read_text(encoding="utf-8"))
         metrics = data.get("metrics", {}) or {}
         if arm == "base_eval":
-            return ("final_z3" in metrics) and (metrics.get("final_eval_mode") != "mid60_n32")
+            return "final_z3" in metrics
         if arm == "falsify_sft":
             return len(metrics.get("step_logs", [])) >= 1
         target_steps = int(job.get("steps", 100))
