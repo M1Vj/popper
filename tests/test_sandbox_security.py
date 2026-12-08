@@ -151,3 +151,41 @@ def test_sandbox_non_json_serializable_return_gives_structured_error() -> None:
         assert "NoSandboxResult" not in res.error
 
 
+def test_sandbox_non_json_serializable_input_returns_structured_error() -> None:
+    """Non-JSON-serializable candidate inputs (bytes/set/complex/huge-int) fail cleanly before os.pipe()."""
+    from popper.envs.pyrefute import PyRefuteTask, verify_pyrefute_witness
+
+    code = "def f(x):\n    return x\n"
+    for bad_input in (
+        [b"abc"],
+        [{1, 2}],
+        [1 + 2j],
+        [[b"nested"]],
+        [{(1, 2): 3}],
+        [10**5000],
+    ):
+        res = run_in_sandbox(code, "f", [bad_input], timeout_sec=1.5)
+        assert not res.ok
+        assert not res.ast_rejected
+        assert not res.timed_out
+        assert res.error is not None
+        assert res.error.startswith("InputSerializationError:"), f"Unexpected result: {res}"
+
+    task = PyRefuteTask(
+        task_id="test_bytes_witness",
+        source="mbpp_disjoint",
+        split="train",
+        entry_point="f",
+        prompt="def f(x): return x + 1",
+        reference_code="def f(x):\n    return x + 1\n",
+        ast_hash="0" * 64,
+        frozen_inputs=[[1]],
+        frozen_outputs=[2],
+        mutant_code="def f(x):\n    return x + 2\n",
+    )
+    assert verify_pyrefute_witness(task, task.mutant_code or "", [b"abc"]) is False
+    assert verify_pyrefute_witness(task, task.mutant_code or "", [{1, 2}]) is False
+    assert verify_pyrefute_witness(task, task.mutant_code or "", [1]) is True
+
+
+

@@ -410,15 +410,19 @@ def run_in_sandbox(
     except ASTSafetyError as exc:
         return SandboxResult(ok=False, results=[], error=str(exc), ast_rejected=True)
 
+    try:
+        payload = json.dumps(
+            {
+                "code": code,
+                "entry_point": entry_point,
+                "inputs": [list(x) if isinstance(x, tuple) else x for x in inputs],
+                "unwrap_solution": unwrap_solution,
+            }
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        return SandboxResult(ok=False, results=[], error=f"InputSerializationError: {exc}")
+
     r_fd, w_fd = os.pipe()
-    payload = json.dumps(
-        {
-            "code": code,
-            "entry_point": entry_point,
-            "inputs": [list(x) if isinstance(x, tuple) else x for x in inputs],
-            "unwrap_solution": unwrap_solution,
-        }
-    ).encode("utf-8")
 
     child_allowed_imports = (
         sorted(ALLOWED_IMPORTS | {"numpy", "cmath"})
