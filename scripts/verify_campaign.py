@@ -29,7 +29,12 @@ if _SCRIPTS_DIR not in sys.path:
 
 from launch_campaign import MANIFEST_DIR, _build_job_catalog  # noqa: E402
 from mega_burst import _build_full_job_map, _manifest_filename_for_job  # noqa: E402
-from popper.analysis.manifest import check_manifest_privacy, validate_manifest  # noqa: E402
+from popper.analysis.manifest import (  # noqa: E402
+    check_manifest_privacy,
+    phase0_gate_failures,
+    public_ood_pending,
+    validate_manifest,
+)
 
 PHASE0_CATALOG_RUN_ID = "phase0_calibration"
 PHASE0_VALID_RUN_IDS = frozenset({"phase0_calibration", "phase0_calibration_pilot"})
@@ -477,19 +482,13 @@ def verify_single_manifest(
     final_z3 = metrics.get("final_z3")
     has_final_z3 = isinstance(final_z3, dict) and len(final_z3) > 0
 
+    if arm != "phase0_calibration" and public_ood_pending(metrics):
+        incomplete_reasons.append(
+            {"code": "public_ood_pending", "detail": "metrics.public_ood.status='pending' (pre-OOD checkpoint only)"}
+        )
+
     if arm == "phase0_calibration":
-        trunc_rate = metrics.get("truncation_rate_512")
-        trunc_fallback = _is_finite_number(trunc_rate) and float(trunc_rate) < 0.05
-        trunc_ok = metrics.get("truncation_gate_passed", trunc_fallback) is True
-        gate_checks = {
-            "blind_spec_gate_passed": metrics.get("blind_spec_gate_passed") is True,
-            "z3_fallback_gate_passed": metrics.get("z3_fallback_gate_passed") is True,
-            "truncation_gate_passed": trunc_ok,
-            "smollm3_no_think_zero_drift_ok": metrics.get("smollm3_no_think_zero_drift_ok") is True,
-        }
-        if "all_phase0_gates_passed" in metrics:
-            gate_checks["all_phase0_gates_passed"] = metrics.get("all_phase0_gates_passed") is True
-        failed_gates = [k for k, ok in gate_checks.items() if not ok]
+        failed_gates = phase0_gate_failures(metrics)
         if failed_gates:
             incomplete_reasons.append(
                 {"code": "phase0_gates_failed", "detail": f"Failed or missing Phase-0 gates: {failed_gates}"}

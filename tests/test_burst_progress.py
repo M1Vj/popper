@@ -1,10 +1,11 @@
 """Regression checks for the GPU scheduler's skip decision."""
 
 import importlib
-import json
 from pathlib import Path
 
 import pytest
+
+from popper.analysis.manifest import write_verified_manifest
 
 
 @pytest.mark.parametrize(
@@ -28,12 +29,23 @@ def test_scheduler_requires_recorded_progress(
     monkeypatch.setattr(burst, "MANIFEST_DIR", tmp_path)
     job = burst._build_full_job_map("fixture")[run_id]
     payload = {
+        "run_id": run_id,
+        "git_sha": "fixture",
+        "model_id": job["model_id"],
+        "arm": job["arm"],
+        "seed": job["seed"],
+        "gpu_type": "fixture",
+        "cu_spent": 1.0,
+        "env": job.get("env", "z3spec"),
+        "epsilon_band": job.get("epsilon_band", "narrow"),
         "metrics": {
             "final_z3": {"evaluated": True},
+            "public_ood": {"cruxeval_i": {"pass1": 0.1}},
             "trajectory": {str(step): {"step": step} for step in checkpoints},
-        }
+        },
+        "per_item_outcomes": {},
     }
     if done is not None:
         payload["completed_steps"] = done
-    (tmp_path / f"{run_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+    write_verified_manifest(tmp_path / f"{run_id}.json", payload)
     assert burst._is_manifest_complete(job) is expected

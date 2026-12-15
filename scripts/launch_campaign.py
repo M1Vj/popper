@@ -24,9 +24,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from popper.analysis.manifest import write_verified_manifest
+from popper.analysis.manifest import atomic_write_bytes, write_verified_manifest
 
 MANIFEST_DIR = REPO_ROOT / "results" / "manifests"
+SUPERSEDED_DIR = REPO_ROOT / ".colab_logs" / "superseded"
+# Arms that finish inside one L4 lease; every other arm is 100-step RLVR and needs A100/G4/H100.
+L4_SAFE_ARMS = frozenset({"phase0_calibration", "base_eval", "falsify_sft", "spurious_reward"})
 
 
 def _session_name_for_run(run_id: str) -> str:
@@ -88,6 +91,71 @@ def _backfill_manifest_cu_spent(manifest_path: Path, cu_spent: float) -> str:
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     payload["cu_spent"] = max(0.0, round(float(cu_spent), 4))
     return write_verified_manifest(manifest_path, payload)
+
+
+def _verify_record(job: dict[str, Any], manifest_dir: Path) -> dict[str, Any]:
+    from verify_campaign import verify_single_manifest
+
+    return verify_single_manifest(job, manifest_dir)
+
+
+def _manifest_accepted(job: dict[str, Any], manifest_dir: Path) -> bool:
+    """Single source of truth for skip/success: the offline verifier's acceptance decision."""
+    return _verify_record(job, manifest_dir)["accepted"] is True
+
+
+def _evidence_rank(job: dict[str, Any], manifest_dir: Path) -> tuple[int, ...]:
+    rec = _verify_record(job, manifest_dir)
+    if rec["status"] in ("missing", "corrupt"):
+        return (0, 0, 0, 0, 0, 0)
+    ts = rec["training_steps"]
+    progress = ts["completed_steps"] or ts["sft_epochs_logged"] or 0
+    pending = any(e["code"] == "public_ood_pending" for e in rec["errors"])
+    ood_drift = sum(1 for d in rec["protocol_drift"] if str(d["code"]).startswith("public_ood"))
+    return (1, int(rec["accepted"]), progress, len(rec["trajectory"]["present_steps"]), int(not pending), -ood_drift)
+
+
+def _snapshot_evidence(job: dict[str, Any], manifest_dir: Path) -> tuple[bytes, tuple[int, ...]] | None:
+    path = manifest_dir / f"{job['run_id']}.json"
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    return data, _evidence_rank(job, manifest_dir)
+
+
+def _keep_stronger_evidence(
+    job: dict[str, Any],
+    manifest_dir: Path,
+    before: tuple[bytes, tuple[int, ...]] | None,
+    tag: str,
+) -> bool:
+    """Restore the pre-round manifest when sync-down replaced it with weaker evidence."""
+    if before is None:
+        return False
+    old_bytes, old_rank = before
+    path = manifest_dir / f"{job['run_id']}.json"
+    try:
+        new_bytes: bytes | None = path.read_bytes()
+    except FileNotFoundError:
+        new_bytes = None
+    if new_bytes == old_bytes:
+        return False
+    if new_bytes is not None:
+        if _evidence_rank(job, manifest_dir) >= old_rank:
+            return False
+        SUPERSEDED_DIR.mkdir(parents=True, exist_ok=True)
+        os.replace(path, SUPERSEDED_DIR / f"{tag}_{path.name}")
+    atomic_write_bytes(path, old_bytes)
+    print(f"[campaign] KEPT stronger prior {path.name}; weaker sync-down moved to {SUPERSEDED_DIR.name}/", flush=True)
+    return True
+
+
+def _dispatch_gpu(job: dict[str, Any]) -> str:
+    gpu = str(job.get("gpu", "L4"))
+    if gpu in ("T4", "L4") and job.get("arm", "") not in L4_SAFE_ARMS:
+        return "A100"
+    return gpu
 
 
 def _git_sha() -> str:
@@ -368,14 +436,15 @@ def _run_single_job(
     lease_broker: str,
     *,
     max_retries: int = 8,
+    max_started_attempts: int = 2,
 ) -> tuple[str, bool, str]:
     run_id = job["run_id"]
     out_manifest = MANIFEST_DIR / f"{run_id}.json"
-    if out_manifest.is_file():
-        print(f"[campaign] SKIP {run_id} (manifest already exists)", flush=True)
+    if _manifest_accepted(job, MANIFEST_DIR):
+        print(f"[campaign] SKIP {run_id} (verified manifest already accepted)", flush=True)
         return run_id, True, "skipped_existing"
 
-    gpu = job.get("gpu", "L4")
+    gpu = _dispatch_gpu(job)
     job_payload = {k: v for k, v in job.items() if k != "gpu"}
 
     pr_src = MANIFEST_DIR / "pyrefute_600.json"
@@ -405,11 +474,13 @@ def _run_single_job(
         launcher_path = tf.name
 
     session_name = _session_name_for_run(run_id)
+    started = 0
     try:
         for attempt in range(1, max_retries + 1):
-            if out_manifest.is_file():
-                print(f"[campaign] SKIP {run_id} (manifest already exists)", flush=True)
+            if _manifest_accepted(job, MANIFEST_DIR):
+                print(f"[campaign] SKIP {run_id} (verified manifest already accepted)", flush=True)
                 return run_id, True, "skipped_existing"
+            before = _snapshot_evidence(job, MANIFEST_DIR)
             cmd = [
                 lease_broker,
                 "run-script",
@@ -437,7 +508,15 @@ def _run_single_job(
                 flush=True,
             )
             proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode == 0 and out_manifest.is_file():
+            restored = _keep_stronger_evidence(job, MANIFEST_DIR, before, f"{session_name}_a{attempt}")
+            produced = (
+                not restored
+                and out_manifest.is_file()
+                and (before is None or out_manifest.read_bytes() != before[0])
+            )
+            if produced or f"[popper] Starting run_id={run_id}" in proc.stdout:
+                started += 1
+            if produced:
                 cu_spent = _lookup_cu_spent(lease_broker, session_name, proc.stdout)
                 if cu_spent is not None:
                     digest = _backfill_manifest_cu_spent(out_manifest, cu_spent)
@@ -446,8 +525,15 @@ def _run_single_job(
                         f"(sha256={digest[:16]})",
                         flush=True,
                     )
+            if proc.returncode == 0 and _manifest_accepted(job, MANIFEST_DIR):
                 print(f"[campaign] OK {run_id}", flush=True)
                 return run_id, True, "ok"
+            if started >= max_started_attempts:
+                print(
+                    f"[campaign] STOP {run_id}: {started} from-zero attempt(s) without an accepted manifest",
+                    flush=True,
+                )
+                return run_id, False, "from_zero_attempts_exhausted"
             combined = (proc.stdout[-1000:] + "\n" + proc.stderr[-1000:]).strip()
             transient = any(
                 tok in combined
@@ -466,7 +552,8 @@ def _run_single_job(
                 f"[campaign] FAIL {run_id} attempt={attempt}/{max_retries} rc={proc.returncode} transient={transient}:\n{combined[-600:]}",
                 flush=True,
             )
-            if not transient or attempt >= max_retries:
+            retryable = transient or (proc.returncode == 0 and started > 0)
+            if not retryable or attempt >= max_retries:
                 return run_id, False, f"rc={proc.returncode}"
             time.sleep(5.0)
         return run_id, False, "exhausted_retries"

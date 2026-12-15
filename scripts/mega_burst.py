@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -31,12 +32,18 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from launch_campaign import (
+    L4_SAFE_ARMS,
     MANIFEST_DIR,
     _backfill_manifest_cu_spent,
     _build_job_catalog,
     _git_sha,
+    _keep_stronger_evidence,
     _lookup_cu_spent,
+    _snapshot_evidence,
+    _verify_record,
 )
+
+_START_RE = re.compile(r"\[mega-burst\] START #\d+ (\S+)")
 
 
 def _manifest_filename_for_job(job: dict[str, Any]) -> str:
@@ -119,6 +126,7 @@ _p0_path = Path("/content/popper/scripts/colab_phase0_pilot.py")
 _p0_path.parent.mkdir(parents=True, exist_ok=True)
 _p0_path.write_text({json.dumps(phase0_src)}, encoding="utf-8")
 
+from popper.analysis.manifest import phase0_gate_failures
 from popper.rl.colab_runner import run_job
 
 JOBS = json.loads({json.dumps(json.dumps(clean_jobs))})
@@ -215,14 +223,10 @@ for job in JOBS:
             _ran_ids.append(rid)
             p0_data = json.loads(p0_file.read_text(encoding="utf-8"))
             m = p0_data.get("metrics", {{}})
-            ok_gates = (
-                bool(m.get("blind_spec_gate_passed"))
-                and bool(m.get("z3_fallback_gate_passed"))
-                and bool(m.get("truncation_gate_passed", float(m.get("truncation_rate_512", 1.0)) < 0.05))
-                and bool(m.get("smollm3_no_think_zero_drift_ok"))
-            )
+            _p0_failed = phase0_gate_failures(m)
+            ok_gates = not _p0_failed
             print(
-                f"[mega-burst] Phase-0 gates ok={{ok_gates}} "
+                f"[mega-burst] Phase-0 gates ok={{ok_gates}} failed={{_p0_failed}} "
                 f"blind={{m.get('blind_spec_leakage_rate')}} "
                 f"z3_fb={{m.get('z3_fallback_rate')}} "
                 f"syn_p1={{m.get('base_synthesis_pass1')}} "
@@ -301,42 +305,38 @@ def _is_t4_compatible_host(job: dict[str, Any]) -> bool:
 def _is_l4_compatible_host(job: dict[str, Any]) -> bool:
     # L4 (22 GB, 300 GB/s) cleanly finishes phase0, base_eval, falsify_sft, and 60-step spurious_reward
     # in one lease; 100-step RLVR requires A100/G4/H100 (>=36 GB) to complete >=80-100 steps cleanly.
-    return job.get("arm", "") in ("phase0_calibration", "base_eval", "falsify_sft", "spurious_reward")
+    return job.get("arm", "") in L4_SAFE_ARMS
 
 
 def _is_manifest_complete(job: dict[str, Any]) -> bool:
-    """Check progress for scheduling. Scientific acceptance requires a separate audit."""
-    mp = MANIFEST_DIR / _manifest_filename_for_job(job)
-    if not mp.is_file():
-        return False
-    arm = job.get("arm", "")
-    if arm == "phase0_calibration":
-        return True
-    try:
-        data = json.loads(mp.read_text(encoding="utf-8"))
-        metrics = data.get("metrics", {}) or {}
-        if arm == "base_eval":
-            return "final_z3" in metrics
-        if arm == "falsify_sft":
-            return len(metrics.get("step_logs", [])) >= 1
-        target_steps = int(job.get("steps", 100))
-        done = data.get("completed_steps")
-        if type(done) is not int or not 0 < done <= target_steps or not metrics.get("final_z3"):
-            return False
-        if arm == "spurious_reward":
-            return done >= min(30, target_steps)
-        model_id = str(job.get("model_id", ""))
-        is_large_lora = bool(job.get("use_lora", False)) and ("1.5B" not in model_id and "1.5b" not in model_id)
-        if is_large_lora:
-            # Only arms scheduled for a mid-run evaluation can supply a step-50
-            # checkpoint. Final-only arms must finish the full training budget.
-            traj = metrics.get("trajectory", {}) or {}
-            if 50 not in job.get("eval_steps", [100]):
-                return done == target_steps and str(target_steps) in traj
-            return done >= int(0.65 * target_steps) and "50" in traj
-        return done >= int(0.8 * target_steps)
-    except Exception:
-        return False
+    """Scheduler skip == offline verifier acceptance (SHA, identity, gates, steps, final OOD)."""
+    return _verify_record(job, MANIFEST_DIR)["accepted"] is True
+
+
+def _phase0_gates_failed() -> bool:
+    rec = _verify_record(_build_full_job_map("offline")["phase0_calibration"], MANIFEST_DIR)
+    return any(e["code"] == "phase0_gates_failed" for e in rec["errors"])
+
+
+def _select_gpu_request(
+    pending: list[dict[str, Any]], gpu: str, gpu_pool: str
+) -> tuple[str, str, list[str]]:
+    """Pick the lease floor/pool so 100-step RLVR jobs are never dispatched to T4/L4."""
+    notes: list[str] = []
+    if gpu == "T4" and not any(_is_t4_compatible_host(j) for j in pending):
+        gpu = "L4"
+        notes.append("All T4-compatible jobs done; upgrading GPU floor to L4.")
+    if gpu != "T4" and not any(_is_l4_compatible_host(j) for j in pending):
+        if gpu == "L4":
+            gpu = "A100"
+            notes.append("All L4-compatible jobs done; upgrading GPU floor to A100.")
+        if gpu_pool:
+            fast_tiers = [t.strip() for t in gpu_pool.split(",") if t.strip().upper() in ("A100", "G4", "H100")]
+            new_pool = ",".join(fast_tiers) if fast_tiers else "A100"
+            if new_pool != gpu_pool:
+                notes.append(f"Narrowing --gpu-pool {gpu_pool} -> {new_pool} (fast-GPU RLVR only).")
+                gpu_pool = new_pool
+    return gpu, gpu_pool, notes
 
 
 def main() -> int:
@@ -353,6 +353,12 @@ def main() -> int:
     parser.add_argument("--max-completion-tokens", type=int, default=512)
     parser.add_argument("--max-rounds", type=int, default=40)
     parser.add_argument("--burst-limit-sec", type=int, default=2340)
+    parser.add_argument(
+        "--max-job-attempts",
+        type=int,
+        default=2,
+        help="Max from-zero starts per run_id in this worker before it is reported instead of retried.",
+    )
     parser.add_argument(
         "--lease-broker",
         default=os.environ.get("POPPER_COLAB_LEASE_BROKER", ""),
@@ -395,50 +401,39 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
+    attempts: dict[str, int] = {}
     round_num = 0
     while round_num < args.max_rounds:
         durable_tmp.mkdir(parents=True, exist_ok=True)
+        if _phase0_gates_failed():
+            print(f"[{args.worker_name}] HALT: phase0_calibration manifest records failed Phase-0 gates.", flush=True)
+            return 4
         job_map = _build_full_job_map(_git_sha(), max_completion_tokens=args.max_completion_tokens)
-        pending = [
-            job_map[rid]
-            for rid in args.queue
-            if not _is_manifest_complete(job_map[rid])
-        ]
+        unfinished = [job_map[rid] for rid in args.queue if not _is_manifest_complete(job_map[rid])]
+        exhausted = [j["run_id"] for j in unfinished if attempts.get(j["run_id"], 0) >= args.max_job_attempts]
+        pending = [j for j in unfinished if j["run_id"] not in exhausted]
         if not pending:
+            if exhausted:
+                print(
+                    f"[{args.worker_name}] STOP: from-zero attempts exhausted "
+                    f"(max {args.max_job_attempts}) without accepted manifests: {exhausted}",
+                    flush=True,
+                )
+                return 1
             print(f"[{args.worker_name}] ALL {len(args.queue)} jobs completed! Exiting cleanly.", flush=True)
             return 0
 
         # Auto-upgrade requested GPU floor BEFORE acquiring a slot if no lower-tier-compatible jobs remain
-        req_gpu = args.gpu
-        if req_gpu == "T4" and not any(_is_t4_compatible_host(j) for j in pending):
-            req_gpu = "L4"
-            args.gpu = "L4"
-            print(f"[{args.worker_name}] All T4-compatible jobs done; upgrading GPU floor to L4.", flush=True)
-
-        req_pool = args.gpu_pool
-        if req_gpu != "T4" and not any(_is_l4_compatible_host(j) for j in pending):
-            if req_gpu == "L4":
-                req_gpu = "A100"
-                args.gpu = "A100"
-                print(
-                    f"[{args.worker_name}] All L4-compatible jobs done; upgrading GPU floor to A100.",
-                    flush=True,
-                )
-            if req_pool:
-                fast_tiers = [t.strip() for t in req_pool.split(",") if t.strip().upper() in ("A100", "G4", "H100")]
-                new_pool = ",".join(fast_tiers) if fast_tiers else "A100"
-                if new_pool != req_pool:
-                    print(
-                        f"[{args.worker_name}] Narrowing --gpu-pool {req_pool} -> {new_pool} (fast-GPU RLVR only).",
-                        flush=True,
-                    )
-                    req_pool = new_pool
-                    args.gpu_pool = new_pool
+        req_gpu, req_pool, notes = _select_gpu_request(pending, args.gpu, args.gpu_pool)
+        args.gpu, args.gpu_pool = req_gpu, req_pool
+        for note in notes:
+            print(f"[{args.worker_name}] {note}", flush=True)
 
         round_num += 1
         round_t0 = time.time()
         owned_names = {_manifest_filename_for_job(j) for j in pending}
         existing_before = {p.name for p in MANIFEST_DIR.glob("*.json")}
+        prior_evidence = {j["run_id"]: _snapshot_evidence(j, MANIFEST_DIR) for j in pending}
         digest = hashlib.sha1(f"{args.worker_name}-{round_num}-{pending[0]['run_id']}".encode("utf-8")).hexdigest()[:6]
         session_name = f"pop-{args.worker_name[:8]}-{digest}"
 
@@ -520,11 +515,20 @@ def main() -> int:
                 rc = p.wait()
                 active_child[0] = None
             stdout_full = "".join(captured_lines)
+            for rid in _START_RE.findall(stdout_full):
+                attempts[rid] = attempts.get(rid, 0) + 1
+            restored = {
+                _manifest_filename_for_job(j)
+                for j in pending
+                if _keep_stronger_evidence(j, MANIFEST_DIR, prior_evidence[j["run_id"]], session_name)
+            }
             new_files = sorted(
                 [
                     p
                     for p in MANIFEST_DIR.glob("*.json")
-                    if p.name in owned_names and (p.name not in existing_before or p.stat().st_mtime > round_t0)
+                    if p.name in owned_names
+                    and p.name not in restored
+                    and (p.name not in existing_before or p.stat().st_mtime > round_t0)
                 ],
                 key=lambda p: p.name,
             )
