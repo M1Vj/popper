@@ -305,7 +305,7 @@ def _is_l4_compatible_host(job: dict[str, Any]) -> bool:
 
 
 def _is_manifest_complete(job: dict[str, Any]) -> bool:
-    """Return True only if verified manifest exists and completed actual training (>=80% steps or >=1 SFT epoch)."""
+    """Check progress for scheduling. Scientific acceptance requires a separate audit."""
     mp = MANIFEST_DIR / _manifest_filename_for_job(job)
     if not mp.is_file():
         return False
@@ -320,15 +320,20 @@ def _is_manifest_complete(job: dict[str, Any]) -> bool:
         if arm == "falsify_sft":
             return len(metrics.get("step_logs", [])) >= 1
         target_steps = int(job.get("steps", 100))
-        done = int(data.get("completed_steps", target_steps))
+        done = data.get("completed_steps")
+        if type(done) is not int or not 0 < done <= target_steps or not metrics.get("final_z3"):
+            return False
         if arm == "spurious_reward":
             return done >= min(30, target_steps)
         model_id = str(job.get("model_id", ""))
         is_large_lora = bool(job.get("use_lora", False)) and ("1.5B" not in model_id and "1.5b" not in model_id)
         if is_large_lora:
-            # 3B/4B LoRA (lr=1e-4) converges by step 50-67 on A100-40GB; accept >=65 steps when final_z3 & CKPT@50 exist.
+            # Only arms scheduled for a mid-run evaluation can supply a step-50
+            # checkpoint. Final-only arms must finish the full training budget.
             traj = metrics.get("trajectory", {}) or {}
-            return done >= int(0.65 * target_steps) and ("final_z3" in metrics) and ("50" in traj)
+            if 50 not in job.get("eval_steps", [100]):
+                return done == target_steps and str(target_steps) in traj
+            return done >= int(0.65 * target_steps) and "50" in traj
         return done >= int(0.8 * target_steps)
     except Exception:
         return False
