@@ -1,0 +1,15 @@
+# Phase-0 Calibration Pilot (L4 + A100, <= 40m bursts)
+experiment: phase0_calibration
+seed: 20261204
+primary_model: Qwen/Qwen2.5-Coder-1.5B-Instruct
+cross_family_model: HuggingFaceTB/SmolLM3-3B
+gates:
+  blind_spec_leakage_max: 0.15
+  z3_fallback_rate_max: 0.02
+  truncation_rate_max: 0.05
+  max_completion_tokens_default: 384
+  max_completion_tokens_bumped: 512
+pilot_steps: 40
+batch_prompts: 16
+group_size: 8
+wall_guard_sec: 2400

@@ -1,14 +1,17 @@
 cff-version: 1.2.0
 message: "If you use POPPER in your research, please cite it using the metadata below."
-title: "POPPER: The Falsification Inversion — Why Training LLMs to Refute Programs Breaks RLVR's Pass@k No-Free-Lunch Frontier and Out-Transfers Forward Synthesis"
+title: "POPPER: Does Learning to Refute Programs Improve Code Synthesis?"
 type: software
 authors:
   - family-names: "Mabansag"
-    given-names: "Vj"
+    given-names: "Vj Formaran"
+    alias: "M1Vj"
+    orcid: "https://orcid.org/0009-0003-3716-3129"
+    affiliation: "Visayas State University, Department of Computer Science and Technology"
 version: "0.1.0"
-date-released: "2026-12-04"
 license: "MIT"
 repository-code: "https://github.com/M1Vj/popper"
+url: "https://github.com/M1Vj/popper"
 keywords:
   - reinforcement-learning-with-verifiable-rewards
   - rlvr

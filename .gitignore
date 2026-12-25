@@ -16,9 +16,17 @@ build/
 .vscode/
 .idea/
 *.swp
+*.swo
+*.tmp
+*.bak
+*.orig
+*~
+.coverage
+htmlcov/
 
 # Local run artifacts, checkpoints, caches (committed artifacts live in results/manifests/ and paper/figures/)
 checkpoints/
+results/checkpoints/
 runs/
 logs/
 raw/
@@ -32,6 +40,13 @@ raw/
 .omc/
 .worktrees/
 .playwright-mcp/
+.colab_logs/
+
+# Explicitly preserve committed result manifests and paper figures
+!results/manifests/
+!results/manifests/*.json
+!paper/figures/
+!paper/figures/*
 
 # Secrets / env files
 .env

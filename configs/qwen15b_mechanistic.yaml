@@ -1,0 +1,49 @@
+# Block 2: Primary Qwen2.5-Coder-1.5B-Instruct Full-FT Mechanistic Suite
+experiment: qwen15b_mechanistic
+model_id: Qwen/Qwen2.5-Coder-1.5B-Instruct
+use_lora: false
+optimizer: adamw_8bit
+dtype: bfloat16
+lr: 5.0e-6
+beta_kl: 0.0
+batch_prompts: 16
+group_size: 8
+max_completion_tokens: 384
+eval_steps: [0, 100]
+runs:
+  - name: exec_only_joint
+    arm: exec_only
+    epsilon_band: narrow
+    steps: 100
+    seeds: [42, 43]
+  - name: falsify_eps_coarse
+    arm: falsify_only
+    epsilon_band: coarse
+    steps: 100
+    seeds: [42, 43]
+  - name: falsify_eps_ultra_thin
+    arm: falsify_only
+    epsilon_band: ultra_thin
+    steps: 100
+    seeds: [42, 43]
+  - name: pyrefute_forward
+    arm: forward_only
+    env: pyrefute_600
+    steps: 100
+    seeds: [42]
+  - name: pyrefute_dual
+    arm: popperian_dual
+    env: pyrefute_600
+    steps: 100
+    seeds: [42]
+  - name: falsify_sft_imitation_trap
+    arm: falsify_sft
+    epsilon_band: narrow
+    epochs: 3
+    seeds: [42, 43]
+  - name: spurious_reward_control
+    arm: spurious_reward
+    steps: 60
+    eval_steps: [0, 60]
+    seeds: [42]
+wall_guard_sec: 2400
