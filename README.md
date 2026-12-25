@@ -279,7 +279,7 @@ The empirical paper reports a retrospective comparison of matched checkpoints. T
 
 ## License & Citation
 
-POPPER is released under the [MIT License](LICENSE). All models (`Qwen/Qwen2.5-Coder-1.5B-Instruct`, `HuggingFaceTB/SmolLM3-3B`, `Qwen/Qwen3-4B`) and benchmarks (`mbpp`, `LeetCodeDataset`, `HumanEval+`, `MBPP+`, `CRUXEval`) are public, ungated open-research artifacts. Full bibliographic metadata is also provided in [CITATION.cff](CITATION.cff).
+POPPER's original software is available under the [MIT License](LICENSE). See [dataset credits and changes](THIRD_PARTY.md) for the sources and terms of the PyRefute records. The [bibliography](paper/references.bib) contains the study references.
 
 ```bibtex
 @misc{mabansag2026popper,

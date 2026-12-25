@@ -480,7 +480,7 @@ Every environment, training algorithm, evaluation metric, and statistical test i
 
 ### 7.3 Ethical Considerations & Explicit Non-Claims
 
-All datasets (`Z3Spec-1000`, `mbpp`, `newfacade/LeetCodeDataset`, `evalplus/humanevalplus`, `evalplus/mbppplus`, `cruxeval-org/cruxeval`) and models (`Qwen2.5-Coder-1.5B-Instruct`, `SmolLM3-3B`, `Qwen3-4B`) are publicly released, ungated research artifacts used strictly under their open licenses (`apache-2.0`, `mit`, `cc-by-4.0`). While automated counterexample finding touches dual-use vulnerability testing concepts, POPPER operates exclusively on self-contained algorithmic specifications and pure sandboxed functions with zero network, filesystem, or systems-exploitation capabilities. Consistent with §2.5, we explicitly disclaim frontier commercial leaderboard superiority, replacement of formal proof assistants on arbitrary stateful software, multi-turn agentic tool use, or oracle-free mutant generation.
+The [dataset credits](../THIRD_PARTY.md) describe the source material, licenses and changes for the PyRefute records. Other datasets and model weights remain subject to their providers' terms. While automated counterexample finding touches dual-use vulnerability testing concepts, POPPER operates exclusively on self-contained algorithmic specifications and pure sandboxed functions with zero network, filesystem, or systems-exploitation capabilities. Consistent with §2.5, we explicitly disclaim frontier commercial leaderboard superiority, replacement of formal proof assistants on arbitrary stateful software, multi-turn agentic tool use, or oracle-free mutant generation.
 
 ---
 

@@ -320,7 +320,9 @@ def test_packaging_citation_license_and_ci_yaml_sanity() -> None:
     cff = yaml.safe_load(citation_path.read_text(encoding="utf-8"))
     assert isinstance(cff, dict)
     assert cff["cff-version"] == "1.2.0"
-    assert "POPPER: The Falsification Inversion" in cff["title"]
+    assert cff["title"] == "POPPER: Does Learning to Refute Programs Improve Code Synthesis?"
+    for path in ("paper/popper.md", "README.md"):
+        assert (REPO_ROOT / path).read_text(encoding="utf-8").splitlines()[0] == "# " + cff["title"]
     assert cff["repository-code"] == "https://github.com/M1Vj/popper"
     assert cff["license"] == "MIT"
     assert cff["version"] == popper.__version__
