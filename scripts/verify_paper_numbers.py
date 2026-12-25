@@ -4,7 +4,7 @@
 Zero-dependency (Python stdlib + optional `git`/`gh` subprocesses) tool with two modes:
 
   1. `--sync`: Deterministically updates all `<!-- POPPER_BLOCK:... -->` and
-     `<!-- POPPER_VAL:... -->` sections in `paper/popper.md` and `README.md`
+     `<!-- POPPER_VAL:... -->` sections in `paper/protocol.md` and `README.md`
      directly from `results/manifests/aggregated_summary.json` and individual
      SHA-256 manifests in `results/manifests/`. Reports all positive, negative,
      partial, refuted, triggered, survived, or pending H1-H4 & KC1-KC6 outcomes
@@ -15,18 +15,18 @@ Zero-dependency (Python stdlib + optional `git`/`gh` subprocesses) tool with two
          (zero allowed unless `--allow-pending`), and exact synced parity.
      (2) BibTeX schema, balanced braces, valid syntax, required fields
          (`author`, `title`, `year`), zero placeholder/TBD entries, arXiv URL
-         consistency, and 1-to-1 citation parity with `paper/popper.md`.
+         consistency, and 1-to-1 citation parity with `paper/protocol.md`.
      (3) On-disk dataset statistics verification directly against
          `src/popper/data/z3spec_1000.json` and `src/popper/data/pyrefute_600.json`.
      (4) Canonical SHA-256 manifest integrity, schema & privacy validation on
          every committed manifest in `results/manifests/*.json`, plus zero stale
          hardcoded `git_sha` claims disagreeing with manifests or git history.
      (5) Strict GFM, LaTeX, Mermaid & Markdown link hygiene across both
-         `paper/popper.md` and `README.md` (zero unescaped `|` in tables, zero
+         `paper/protocol.md` and `README.md` (zero unescaped `|` in tables, zero
          raw `$$` inline with prose, zero bare `%` in math, zero broken repo links).
      (6) Strict zero-PII / zero-secret / zero-hardcoded-local-path scan across
          ALL git-tracked files in the repository.
-     (7) Optional `--check-gfm`: live GitHub GFM rendering of BOTH `paper/popper.md`
+     (7) Optional `--check-gfm`: live GitHub GFM rendering of BOTH `paper/protocol.md`
          and `README.md` via `gh api /markdown`, asserting exact `<table>` counts,
          Mermaid code-block rendering, zero raw pipe-table leaks, and zero
          unrendered `$$` blocks in HTML text.
@@ -50,7 +50,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SUMMARY = REPO_ROOT / "results" / "manifests" / "aggregated_summary.json"
 DEFAULT_MANIFESTS_DIR = REPO_ROOT / "results" / "manifests"
-DEFAULT_PAPER = REPO_ROOT / "paper" / "popper.md"
+DEFAULT_PAPER = REPO_ROOT / "paper" / "protocol.md"
 DEFAULT_BIB = REPO_ROOT / "paper" / "references.bib"
 DEFAULT_README = REPO_ROOT / "README.md"
 DEFAULT_Z3SPEC_DATA = REPO_ROOT / "src" / "popper" / "data" / "z3spec_1000.json"
@@ -316,7 +316,7 @@ def _mean_zero_var_group_frac(
 
 
 # ---------------------------------------------------------------------------
-# Block & Inline Value Renderers (paper/popper.md + README.md)
+# Block & Inline Value Renderers (paper/protocol.md + README.md)
 # ---------------------------------------------------------------------------
 
 
@@ -333,17 +333,10 @@ def build_inline_values(
 
     # Manuscript status line
     if not summary or n_manifests == 0:
-        manuscript_status = (
-            "Pre-Registered Manuscript Draft (Phase-2 Code & Precomputed Environments Complete; "
-            "Experimental Tables Awaiting SHA-256 Colab GPU Manifests — All Unrun Empirical Metrics "
-            "Explicitly Marked `[PENDING_MANIFEST]`)"
-        )
+        manuscript_status = "Full study protocol. The exploratory paper reports the available matched checkpoints separately."
         results_provenance_notice = (
-            "All experimental tables and figures in this section are programmatically generated from "
-            "committed SHA-256 run manifests (`results/manifests/*.json`) via `scripts/analyze_results.py`, "
-            "`scripts/generate_paper_figures.py`, and `scripts/verify_paper_numbers.py --sync`. Until the "
-            "Colab GPU campaign completes and manifests are verified on disk, every unrun GPU metric is "
-            "explicitly marked `[PENDING_MANIFEST]`. Zero empirical numbers are fabricated or estimated."
+            "These tables describe the planned multi-seed analysis. "
+            "A pending field means that the full comparison has not been verified. Individual checkpoints may already exist."
         )
     else:
         v_parts = []
@@ -1655,7 +1648,7 @@ def check_dataset_statistics(
     readme_text: str,
     ledger: CheckLedger,
 ) -> list[str]:
-    """Verify exact dataset statistics in paper/popper.md & README.md against on-disk JSON."""
+    """Verify exact dataset statistics in paper/protocol.md & README.md against on-disk JSON."""
     errors: list[str] = []
 
     # --- Z3Spec-1000 ---
@@ -1773,7 +1766,7 @@ def check_dataset_statistics(
             ok_paper_t2 = eps_triple in paper_text and yield_paper in paper_text
             if not ok_paper_t2:
                 errors.append(
-                    f"paper/popper.md Table 2 missing exact `{band}` stats ({yield_paper}, {eps_triple})"
+                    f"paper/protocol.md Table 2 missing exact `{band}` stats ({yield_paper}, {eps_triple})"
                 )
             ledger.record(CAT_DATASETS, f"paper_table2_match:{band}", ok_paper_t2, eps_triple)
 
@@ -1875,8 +1868,8 @@ def check_dataset_statistics(
         if bad_vecs != 0:
             errors.append(f"PyRefute {bad_vecs} tasks have invalid frozen_inputs/frozen_outputs")
 
-        # Verify paper/popper.md and README.md cite exact PyRefute numbers
-        for doc_name, doc_txt in (("paper/popper.md", paper_text), ("README.md", readme_text)):
+        # Verify paper/protocol.md and README.md cite exact PyRefute numbers
+        for doc_name, doc_txt in (("paper/protocol.md", paper_text), ("README.md", readme_text)):
             for num_label, num_val in (
                 ("total_tasks", str(n_total)),
                 ("train_tasks", str(n_tr)),
@@ -2882,7 +2875,7 @@ def run_check(args: argparse.Namespace) -> int:
     total_pending = len(pending_paper) + len(pending_readme)
     ledger.record(
         CAT_MARKERS,
-        "paper/popper.md:pending_placeholders",
+        "paper/protocol.md:pending_placeholders",
         args.allow_pending or len(pending_paper) == 0,
         f"{len(pending_paper)} line(s) ({'allowed' if args.allow_pending else 'strict'})",
     )
@@ -2946,6 +2939,16 @@ def run_check(args: argparse.Namespace) -> int:
     )
     hygiene_errors = hygiene_paper + hygiene_readme
     errors.extend(hygiene_errors)
+
+    # The empirical paper has no placeholders, even when the protocol is incomplete.
+    if paper_path.resolve() == DEFAULT_PAPER.resolve():
+        empirical = REPO_ROOT / "paper" / "popper.md"
+        report_text = empirical.read_text(encoding="utf-8")
+        errors.extend(check_pending_placeholders(empirical, report_text))
+        _, _, report_errors = check_gfm_and_latex_hygiene(
+            empirical, report_text, ledger, allow_pending=False
+        )
+        errors.extend(report_errors)
 
     # Suite 6: Repo-wide zero-PII / zero-secret / zero-hardcoded-local-path scan
     n_scanned, pii_errors = check_repo_wide_zero_pii_and_paths(
@@ -3033,7 +3036,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_MANIFESTS_DIR),
         help="Directory containing verified run manifest JSON files",
     )
-    parser.add_argument("--paper", default=str(DEFAULT_PAPER), help="Path to paper/popper.md")
+    parser.add_argument("--paper", default=str(DEFAULT_PAPER), help="Path to paper/protocol.md")
     parser.add_argument("--bib", default=str(DEFAULT_BIB), help="Path to paper/references.bib")
     parser.add_argument("--readme", default=str(DEFAULT_README), help="Path to README.md")
     parser.add_argument(
@@ -3049,7 +3052,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-pending",
         action="store_true",
-        help="Allow [PENDING_MANIFEST] placeholders & missing summary during pre-GPU dry checks.",
+        help="Allow [PENDING_MANIFEST] placeholders & missing summary when checking the full study template.",
     )
     parser.add_argument(
         "--check-gfm",

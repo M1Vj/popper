@@ -65,6 +65,9 @@ jobs:
       - name: Run full offline CPU unit test suite
         run: pytest -v --durations=10
 
+      - name: Verify the matched checkpoint paper tables
+        run: python scripts/observed_results.py --check
+
       - name: Verify SHA-256 integrity and schema of committed manifests
         run: |
           python - <<'PY'
